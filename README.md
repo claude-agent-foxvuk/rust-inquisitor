@@ -1,184 +1,189 @@
 # rust-inquisitor
 
-Агрессивная обёртка над `cargo` для Rust. Обычный cargo мирится с предупреждениями —
-инквизитор нет. Работает **пассивно**: после одноразовой установки каждый обычный
-`cargo build/test/run/clippy` идёт через него сам, без префиксов.
+An aggressive wrapper around `cargo` for Rust. Plain cargo tolerates warnings —
+the inquisitor does not. It works **passively**: after a one-time setup, every
+ordinary `cargo build/test/run/clippy` goes through it automatically, with no prefix.
 
-## Таблица строгости
+## Severity mapping
 
-| Обычный cargo | rust-inquisitor | Что происходит |
+| Plain cargo | rust-inquisitor | Result |
 |---|---|---|
-| `warning` (предупреждение) | **`error` (ошибка)** | Сборка **блокируется** |
-| `error` (ошибка) | **`fatal error` (фатальная ошибка)** | Сборка заблокирована |
+| `warning` | **`error`** | Build is **blocked** |
+| `error` | **`fatal error`** | Build is blocked |
 
-Ни одного предупреждения. Ни одного «оно же скомпилировалось». Если есть warning —
-это уже провал, и бинарь не запускается (для `run`/`test` — в буквальном смысле не стартует).
+No warnings whatsoever. No "it compiled, ship it". A warning is already a failure,
+and the binary does not start (for `run`/`test` — literally does not start).
 
-## Версии (актуально на 2026-12-16)
+## Versions (as of 2026-12-16)
 
-| Что | Версия | Почему |
+| What | Version | Why |
 |---|---|---|
-| Rust toolchain для разработки | **1.100.1** (2026-11-27), пин в `rust-toolchain.toml` | Свежайший stable; релизы каждые 6 недель, следующий 1.101.0 — 2026-12-24. При обновлении тулчейна правь только `channel` |
-| Edition | **2024** | Новейшая на сегодня (стабильна с 1.85), другой пока не анонсировано |
-| `rust-version` (MSRV) | **1.88** | Минимум, который реально нужен коду (let-chains). Это пол совместимости, а не версия разработки: на более свежем компиляторе собирается тем более |
-| Зависимости | **0** | Устаревать нечему: `cargo install` работает офлайн |
+| Development Rust toolchain | **1.100.1** (2026-11-27), pinned in `rust-toolchain.toml` | Latest stable; releases every 6 weeks, next is 1.101.0 on 2026-12-24. To move the pin, edit only `channel` |
+| Edition | **2024** | The newest so far (stable since 1.85); no successor has been announced |
+| `rust-version` (MSRV) | **1.88** | The minimum the code actually needs (let-chains). This is a compatibility floor, not the development version: newer compilers work too |
+| Dependencies | **0** | Nothing to go stale: builds offline |
 
-## Режимы работы
+## Modes
 
-| Режим | Как запускается | Сборка на варнинге | Подписи `error:`/`fatal error:` | clippy |
+| Mode | How it runs | On warnings | `error:`/`fatal error:` labels | clippy |
 |---|---|---|---|---|
-| Явный | `rust-inquisitor build …` | блокируется, exit `2` | ✅ точно по таблице | ✅ аудит clippy |
-| **Пассивный (враппер)** — рекомендуется | обычный `cargo build …` после установки | блокируется, cargo exit `101` | ⚠️ cargo рендерит сам и сохраняет исходную подпись, но считает варнинг ошибкой и валит сборку («due to 1 previous error») | ✅ (если стоят оба ключа, см. ниже) |
-| **Пассивный (шим)** | обычный `cargo build …`, бинарь назван `cargo` и первым в PATH | блокируется, exit `2` | ✅ точно по таблице | ✅ аудит clippy |
-| Shell-версия `../rust-inquisitor.sh` | `./rust-inquisitor.sh build …` | блокируется, exit `2` | ✅ | ✅ (лайт-подсчёт) |
+| Explicit | `rust-inquisitor build …` | blocked, exit `2` | ✅ exactly as in the table | ✅ clippy audit |
+| **Passive (wrapper)** — recommended | plain `cargo build …` after setup | blocked, cargo exit `101` | ⚠️ cargo renders diagnostics itself and keeps the original label, but counts the escalated warning as an error and fails the build ("due to 1 previous error") | ✅ (when both keys are set, see below) |
+| **Passive (shim)** | plain `cargo build …`, binary named `cargo` and first in PATH | blocked, exit `2` | ✅ exactly as in the table | ✅ clippy audit |
 
-Пассивно умеет только Rust-версия (бинарь), shell — только вручную.
+## Passive setup (cargo wrapper config)
 
-## Пассивная установка (враппер в конфиге cargo)
+From a clone of the [GitHub repository](https://github.com/claude-agent-foxvuk/rust-inquisitor):
 
 ```bash
-# из корня репозитория (соберёт бинарь пинутым тулчейном и пропишет конфиг):
-./rust-inquisitor/install-passive.sh --build
-# или если бинарь уже установлен (cargo install --path ./rust-inquisitor):
-./rust-inquisitor/install-passive.sh
+# builds the binary with the pinned toolchain and writes the config:
+./install-passive.sh --build
+# or, if the binary is already installed (cargo install rust-inquisitor):
+./install-passive.sh
 ```
 
-Что делает установщик:
+The installer:
 
-- Прописывает в `$CARGO_HOME/config.toml` (обычно `~/.cargo/config.toml`, с бэкапом):
+- Writes both keys to `$CARGO_HOME/config.toml` (usually `~/.cargo/config.toml`, with a backup):
   ```toml
   [build]
   rustc-wrapper = "/path/to/rust-inquisitor"
   rustc-workspace-wrapper = "/path/to/rust-inquisitor"
   ```
-  Оба ключа нужны: `rustc-workspace-wrapper` при включении сам сбрасывает кэш
-  воркспейса (уже собранное с варнингами пересоберётся и заблокируется),
-  а `rustc-wrapper` дополнительно накрывает `clippy-driver` (иначе `cargo clippy`
-  workspace-враппер перезаписывает и инквизитор пропускает).
-- Чужие врапперы не затирает: если `rustc-wrapper` уже занят (например, sccache),
-  ставит только свободный ключ и честно предупреждает про ограничения такого режима.
-- Дальше — ничего запускать не надо: любой `cargo build/test/run/clippy` из любого
-  места идёт через инквизитора. Откат: `./rust-inquisitor/uninstall-passive.sh`.
+  Both keys are needed: `rustc-workspace-wrapper` resets the workspace cache when
+  enabled (already-built artifacts with warnings get rebuilt and blocked), and
+  `rustc-wrapper` additionally covers `clippy-driver` (otherwise `cargo clippy`
+  overwrites the workspace wrapper and the inquisitor is skipped).
+- Never clobbers other wrappers: if `rustc-wrapper` is already taken (e.g. by
+  sccache), it installs only the free key and warns about that mode's limitations.
+- After that, nothing needs to be launched: every `cargo build/test/run/clippy`
+  from anywhere goes through the inquisitor. Undo with `./uninstall-passive.sh`.
 
-То же самое вручную — просто добавь два ключа выше в config.toml, либо только для
-одного проекта в его `.cargo/config.toml` (см. `passive-project.example.toml`;
-cargo читает конфиг от текущей папки вверх, поэтому запускать cargo нужно из проекта).
+The same manually — just add the two keys above to config.toml, or only for one
+project in its `.cargo/config.toml` (see `passive-project.example.toml` in the
+repository; cargo reads config from the current directory upwards, so run cargo
+from inside the project).
 
-## Пассивная установка (шим в PATH)
+## Passive setup (PATH shim)
 
 ```bash
-./rust-inquisitor/install-passive.sh --mode shim
+./install-passive.sh --mode shim
 ```
 
-Кладёт симлинк `~/.local/bin/rust-inquisitor-shim/cargo` → бинарь и блок с PATH
-в `~/.bashrc`/`~/.zshrc`. После перезапуска шелла каждый `cargo …` проходит полный
-аудит как в явном режиме (exit `2` на варнингах, подписи по таблице).
-Настоящий cargo находится сам (пропуская себя же в PATH); `cargo --version` и
-прочие не-компиляторные команды пробрасываются прозрачно. Один из режимов обычно
-достаточен — `--mode both` есть, но это двойная работа.
+Places a `cargo` symlink (`~/.local/bin/rust-inquisitor-shim/cargo` → the binary)
+and a PATH block in `~/.bashrc`/`~/.zshrc`. After restarting the shell, every
+`cargo …` call goes through the full audit just like explicit mode (exit `2` on
+warnings, labels per the table). The real cargo is located automatically (skipping
+the shim itself in PATH); `cargo --version` and other non-compiler commands pass
+through transparently. One of the passive modes is normally enough — `--mode both`
+exists, but it is duplicated work.
 
-## Обычное использование (явный режим)
+## Explicit usage
 
 ```bash
-cargo install --path ./rust-inquisitor   # или готовый bin/rust-inquisitor
+cargo install rust-inquisitor
 
 rust-inquisitor build --release
 rust-inquisitor check
 rust-inquisitor clippy -- -D clippy::all
 rust-inquisitor test
 rust-inquisitor run --bin app
-rust-inquisitor cargo build        # слово cargo тоже можно, оно снимается
+rust-inquisitor cargo build        # the word "cargo" is optional and stripped
 ```
 
-Поддерживаемые с аудитом подкоманды: `build`, `check`, `clippy`, `test`, `run`, `bench`.
-Всё остальное (`fmt`, `doc`, `--version`, `new`, …) пробрасывается в cargo напрямую.
+Audited subcommands: `build`, `check`, `clippy`, `test`, `run`, `bench`.
+Everything else (`fmt`, `doc`, `--version`, `new`, …) passes through to cargo directly.
 
-Без компиляции самого инквизитора — shell-версия лайт: `./rust-inquisitor.sh build`.
+Quick check on a throwaway project with an unused variable:
 
-## Коды выхода (явный режим и шим)
+```bash
+cargo new warn-demo
+# edit warn-demo/src/main.rs to declare an unused variable
+rust-inquisitor build --manifest-path warn-demo/Cargo.toml
+# → the warning is shown as "error:", exit code 2, nothing runs
+# fix the warning and the same command succeeds
+```
 
-| Код | Значение |
+## Exit codes (explicit mode and shim)
+
+| Code | Meaning |
 |---:|---|
-| `0` | Чисто: 0 ошибок, 0 предупреждений — исходная команда выполнена |
-| `2` | Были предупреждения → повышены до **ошибки**, заблокировано |
-| `101` | Были ошибки → **фатальная ошибка** (как у самого cargo) |
+| `0` | Clean: 0 errors, 0 warnings — the original command ran |
+| `2` | Warnings found → escalated to **errors**, blocked |
+| `101` | Errors found → **fatal error** (same as cargo) |
 
-В пассивном враппер-режиме код выставляет уже сам cargo: `101` при любой заблокированной сборке.
+In passive wrapper mode cargo assigns the exit code itself: `101` for any blocked build.
 
-## Как работает
+## Language
 
-- **Явный режим и шим (audit-first).** Сначала `cargo check` (для clippy — `cargo clippy`)
-  по вашим флагам с `--message-format=json`. Диагностики перемаркировываются
-  (`warning:` → `error:`, `error:` → `fatal error:`). Есть ошибки → exit 101, есть
-  предупреждения → exit 2, исходная команда в этих случаях **не запускается**.
-  Локальные `.rs` предварительно «трогаются» по mtime, чтобы cargo не отдал
-  кэшированный `Fresh` без предупреждений. Чисто → исходная команда как обычно.
-- **Пассивный враппер-режим.** Cargo вызывает бинарь как враппер компилятора
-  (`<bin> <rustc> …`, при clippy — `<bin> <clippy-driver> <rustc> …`). Инквизитор
-  запускает настоящий компилятор, перемаркировывает JSON-диагностики
-  (level варнинга → `error`, rendered-префиксы по таблице) и при варнингах
-  завершается с ошибкой компилятора — cargo валит сборку. Если оба wrapper-ключа
-  указывают на инквизитора, внешний слой прозрачно пробрасывает вызов внутрь
-  (без двойного повышения). Cargo сам рендерит диагностику человеку, поэтому
-  исходная подпись `warning:`/`error:` в его выводе может сохраняться — но
-  считает он её уже ошибкой и сборку блокирует.
+The inquisitor's own messages are English by default and switch to Russian when
+the system locale is Russian (`LANGUAGE`, `LC_ALL`/`LC_MESSAGES`/`LANG`; on
+Windows, the user interface language of the system). Force it with
+`RUST_INQUISITOR_LANG=en` or `RUST_INQUISITOR_LANG=ru`. Diagnostics from cargo
+and rustc themselves keep their original wording — only the inquisitor's
+framing (audit verdicts and `--help`) is translated.
 
-## Прощение (стыдливый режим)
+## How it works
+
+- **Explicit mode and shim (audit-first).** First runs `cargo check` (or
+  `cargo clippy` for clippy) with your flags and `--message-format=json`.
+  Diagnostics are re-labelled (`warning:` → `error:`, `error:` → `fatal error:`).
+  Errors → exit 101, warnings → exit 2, and in both cases the original command
+  **does not run at all**. Local `.rs` files are "touched" (mtime only) beforehand
+  so cargo cannot answer with a cached `Fresh` result that hides warnings.
+  Clean → the original command runs as usual.
+- **Passive wrapper mode.** Cargo invokes the binary as a compiler wrapper
+  (`<bin> <rustc> …`, and under clippy `<bin> <clippy-driver> <rustc> …`). The
+  inquisitor runs the real compiler, re-labels the JSON diagnostics (warning level
+  → `error`, rendered prefixes per the table) and exits with a compiler failure
+  when warnings are present — so cargo fails the build. When both wrapper keys
+  point at the inquisitor, the outer layer transparently forwards the call to the
+  inner one (no double escalation). Cargo renders diagnostics for humans itself,
+  so the original `warning:`/`error:` label may be preserved in its output — but
+  it counts the diagnostic as an error and blocks the build.
+
+## Forgiveness (the shameful mode)
 
 ```bash
 RUST_INQUISITOR_ALLOW_WARNINGS=1 rust-inquisitor build
 rust-inquisitor --allow-warnings build
 ```
 
-В пассивном режиме — та же env-переменная из шелла, либо в config.toml cargo:
+In passive mode — the same environment variable from the shell, or in cargo's config.toml:
 
 ```toml
 [env]
 RUST_INQUISITOR_ALLOW_WARNINGS = "1"
 ```
 
-Предупреждения останутся предупреждениями и не заблокируют сборку. Ошибки всё равно fatal.
+Warnings then stay warnings and do not block the build. Errors are still fatal.
 
-Прочие переменные: `RUST_INQUISITOR_NO_TOUCH=1` — не трогать mtime у `.rs`
-(тогда повторный аудит по кэшу может пропустить уже виденные предупреждения).
+Other variable: `RUST_INQUISITOR_NO_TOUCH=1` — do not touch `.rs` mtimes
+(a repeat audit against a warm cache may then miss already-seen warnings).
 
-## Ограничения
+## Limitations
 
-- Пассивный враппер ловит только то, что компилирует rustc/clippy-driver:
-  `cargo doc` (rustdoc) и предупреждения самого манифеста он не видит; для них — шим или явный режим.
-- Вывод build-скриптов (`println!` из build.rs) — не диагностика компилятора и не блокируется ни в одном режиме.
-- В режиме «только `rustc-wrapper`» (workspace-слот занят чужим враппером) при включении
-  разово нужен `cargo clean` в проектах: сам по себе этот ключ кэш не сбрасывает.
-- В режиме «только `rustc-workspace-wrapper`» (sccache в rustc-слоте) `cargo clippy`
-  инквизитора не наследует — clippy-driver перезаписывает workspace-враппер.
-- Явный аудит идёт через `check`, поэтому ошибки линковки ловит уже сама исходная
-  команда (и честно умрёт с кодом 101).
-- IDE (rust-analyzer и т.п.) могут задавать свои врапперы/окружение — пассивность
-  гарантирована прежде всего для терминального cargo и CI.
+- The passive wrapper only sees what rustc/clippy-driver compiles: `cargo doc`
+  (rustdoc) and manifest warnings are invisible to it; use the shim or explicit mode for those.
+- Build-script output (`println!` from build.rs) is not a compiler diagnostic and is not blocked in any mode.
+- In "only `rustc-wrapper`" mode (workspace slot taken by another wrapper), run
+  `cargo clean` once per project when enabling: that key alone does not reset the cache.
+- In "only `rustc-workspace-wrapper`" mode (sccache in the rustc slot), `cargo clippy`
+  does not inherit the inquisitor — clippy-driver overwrites the workspace wrapper.
+- The explicit audit goes through `check`, so linker errors are caught by the
+  original command itself (which then honestly dies with code 101).
+- IDEs (rust-analyzer etc.) may set their own wrappers/environment — passivity is
+  guaranteed primarily for terminal cargo and CI.
 
-## Демо
-
-В соседней папке `../demo/` фикстуры `clean`, `warn`, `error`, `clippywarn`
-(все на edition 2024):
+## Development
 
 ```bash
-rust-inquisitor build --manifest-path ../demo/clean/Cargo.toml      # ✅ exit 0
-rust-inquisitor build --manifest-path ../demo/warn/Cargo.toml       # ❌ exit 2, warning показан как error
-rust-inquisitor build --manifest-path ../demo/error/Cargo.toml      # 💀 exit 101, fatal error
-rust-inquisitor run   --manifest-path ../demo/warn/Cargo.toml       # программа даже не стартует
-cargo build --manifest-path ../demo/clippywarn/Cargo.toml           # пассивно: ✅ (rustc чист)
-cargo clippy --manifest-path ../demo/clippywarn/Cargo.toml          # пассивно: ❌ (clippy-варнинг = ошибка)
-```
-
-## Разработка
-
-```bash
-cargo fmt                  # rustfmt (стиль edition 2024)
-cargo clippy --all-targets # инквизитор обязан проходить свой clippy чисто
-cargo test                 # юнит-тесты перемаркировки и распознавания режимов
+cargo fmt                  # rustfmt (edition 2024 style)
+cargo clippy --all-targets # the inquisitor must pass its own clippy cleanly
+cargo test                 # unit tests for re-labelling and mode detection
 cargo build --release
-rust-inquisitor build --release   # самопроверка аудитом
+rust-inquisitor build --release   # self-audit
 ```
 
-Тулчейн пинится файлом `rust-toolchain.toml` (rustup сам скачает указанный канал
-с компонентами clippy/rustfmt). Ноль зависимостей — собирать можно офлайн.
+The toolchain is pinned by `rust-toolchain.toml` (rustup downloads the specified
+channel with clippy/rustfmt automatically). Zero dependencies — builds offline.

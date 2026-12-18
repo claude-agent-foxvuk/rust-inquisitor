@@ -1,38 +1,167 @@
-//! rust-inquisitor — агрессивная обёртка над cargo (Rust 2024 edition, MSRV 1.88).
+//! rust-inquisitor — an aggressive wrapper around cargo (Rust 2024 edition, MSRV 1.88).
 //!
-//! Маппинг строгостей:
-//!   обычный cargo:  warning  /  error
-//!   rust-inquisitor: error (БЛОКИРУЕТ, exit 2) / fatal error (exit 101)
+//! Severity mapping:
+//!   plain cargo:      warning  /  error
+//!   rust-inquisitor:  error (BLOCKS, exit 2) / fatal error (exit 101)
 //!
-//! Режимы запуска:
-//!   1. Явный: `rust-inquisitor build|check|clippy|test|run …` — аудит, затем команда.
-//!   2. Пассивный rustc-wrapper: cargo вызывает нас как `rust-inquisitor <rustc> …`
-//!      (или с явным флагом `--rustc-wrapper-mode`). Диагностики rustc/clippy
-//!      перемаркировываются на лету, варнинги валят сборку. Включается пропиской
-//!      в $CARGO_HOME/config.toml (`build.rustc-wrapper`) — см. install-passive.sh.
-//!   3. Пассивный cargo-шим: бинарь назван `cargo` и стоит первым в PATH —
-//!      каждый `cargo build|…` проходит аудит сам, без префикса.
+//! Run modes:
+//!   1. Explicit: `rust-inquisitor build|check|clippy|test|run …` — audit first, then the command.
+//!   2. Passive rustc-wrapper: cargo calls us as `rust-inquisitor <rustc> …`
+//!      (or with the explicit `--rustc-wrapper-mode` flag). rustc/clippy
+//!      diagnostics are re-labelled on the fly and warnings fail the build.
+//!      Enabled via $CARGO_HOME/config.toml (`build.rustc-wrapper`) — see install-passive.sh.
+//!   3. Passive cargo shim: the binary is named `cargo` and sits first in PATH —
+//!      every `cargo build|…` audits itself, no prefix needed.
+//!
+//! Interface messages follow the system locale: English by default, Russian when
+//! the system locale is Russian (see `detect_lang` below).
 
-#![forbid(unsafe_code)]
+// NOTE: no `#![forbid(unsafe_code)]` — exactly one unsafe call exists:
+// a Windows locale query (`windows_ui_is_russian` near `detect_lang`).
 
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 
-/// Только предупреждения повышены до ошибок — заблокировано.
+/// Warnings only, escalated to errors — blocked.
 const EXIT_BLOCKED_WARNINGS: i32 = 2;
-/// Фатальная ошибка cargo/rustc (совпадает с кодом самого cargo).
+/// Fatal cargo/rustc failure (matches cargo's own exit code).
 const EXIT_FATAL: i32 = 101;
-/// Код неудачи компилятора в rustc-wrapper режиме (как у настоящего rustc при ошибках).
+/// Compiler-failure code in rustc-wrapper mode (like rustc itself on errors).
 const EXIT_COMPILER_FAILURE: i32 = 1;
 
 const COMPILE_SUBCOMMANDS: &[&str] = &["build", "check", "clippy", "test", "run", "bench"];
 
-fn print_help() {
-    eprintln!(
-        r#"rust-inquisitor — агрессивная обёртка над cargo
+// ---------- interface language (system locale) ----------
+
+/// Interface language for our own messages. Compiler diagnostics themselves
+/// stay in cargo/rustc wording; only the inquisitor's framing is translated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lang {
+    En,
+    Ru,
+}
+
+static LANG: OnceLock<Lang> = OnceLock::new();
+
+fn lang() -> Lang {
+    *LANG.get_or_init(detect_lang)
+}
+
+fn is_russian() -> bool {
+    lang() == Lang::Ru
+}
+
+/// Pick the English or Russian variant of a message.
+fn pick<'a>(en: &'a str, ru: &'a str) -> &'a str {
+    if is_russian() { ru } else { en }
+}
+
+/// Map a locale tag (`ru_RU.UTF-8`, `en-US`, `ru`…) to a supported language
+/// via its primary subtag; anything else is `None`.
+fn lang_from_tag(value: &str) -> Option<Lang> {
+    let value = value.trim().to_ascii_lowercase();
+    let value = value.split(['.', '@']).next()?;
+    match value.split(['-', '_']).next()? {
+        "ru" | "rus" => Some(Lang::Ru),
+        "en" | "eng" => Some(Lang::En),
+        _ => None,
+    }
+}
+
+/// First recognized language in a colon-separated preference list (`LANGUAGE`).
+fn lang_from_list(value: &str) -> Option<Lang> {
+    value.split(':').find_map(lang_from_tag)
+}
+
+/// Detect the interface language from the environment:
+/// `RUST_INQUISITOR_LANG` override (`en`/`ru`; `auto` or junk falls through),
+/// then `LANGUAGE`, then `LC_ALL`/`LC_MESSAGES`/`LANG`, then — on Windows —
+/// the user interface language of the system. Default: English.
+fn detect_lang() -> Lang {
+    if let Ok(v) = env::var("RUST_INQUISITOR_LANG")
+        && let Some(l) = lang_from_tag(&v)
+    {
+        return l;
+    }
+    if let Ok(v) = env::var("LANGUAGE")
+        && let Some(l) = lang_from_list(&v)
+    {
+        return l;
+    }
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(v) = env::var(key)
+            && let Some(l) = lang_from_tag(&v)
+        {
+            return l;
+        }
+    }
+    #[cfg(windows)]
+    if windows_ui_is_russian() {
+        return Lang::Ru;
+    }
+    Lang::En
+}
+
+/// On Windows `LANG` is usually unset even on a Russian system, so ask the OS:
+/// primary language 0x19 is Russian.
+#[cfg(windows)]
+fn windows_ui_is_russian() -> bool {
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // SAFETY: a plain query with no pointers — the call cannot fail unsafely.
+    let langid = unsafe { GetUserDefaultUILanguage() };
+    langid & 0x03ff == 0x0019
+}
+
+const HELP_EN: &str = r#"rust-inquisitor — an aggressive wrapper around cargo
+
+Plain cargo:        warning              / error
+rust-inquisitor:    error (blocks!)      / fatal error
+
+Usage:
+  rust-inquisitor <cargo-command> [args...]
+  rust-inquisitor cargo <cargo-command> [args...]
+  rust-inquisitor --allow-warnings <cargo-command> [...]   # forgive warnings (shameful)
+
+Passive modes (nothing to launch):
+  1) Globally, via cargo config (recommended):
+       [build]
+       rustc-wrapper = "/path/to/rust-inquisitor"
+       rustc-workspace-wrapper = "/path/to/rust-inquisitor"
+     in $CARGO_HOME/config.toml — install-passive.sh writes it for you.
+     (cargo passes the rustc path as the first argument, so the mode is
+      detected automatically; the workspace key also resets the cache when
+      enabled, and the rustc key additionally covers clippy-driver.)
+  2) Binary named `cargo`, first in PATH — every cargo call goes through the audit.
+
+Examples:
+  rust-inquisitor build --release
+  rust-inquisitor check
+  rust-inquisitor clippy -- -D clippy::all
+  rust-inquisitor test
+  rust-inquisitor run --bin app
+
+Exit codes:
+  0    clean: no errors, no warnings
+  2    there were warnings -> escalated to ERRORS, build blocked
+  101  there were errors -> FATAL ERROR (same as cargo)
+
+Environment variables:
+  RUST_INQUISITOR_ALLOW_WARNINGS=1   do not block on warnings
+  RUST_INQUISITOR_NO_TOUCH=1         do not touch .rs mtimes (audit may miss a warm cache)
+  RUST_INQUISITOR_LANG=en|ru         message language (default: system locale)
+
+How it works: audit-first — `cargo check/clippy --message-format=json` runs first,
+and the real command runs only with zero warnings and zero errors.
+Non-compiler commands (fmt/doc/--version…) pass straight through to cargo.
+In passive rustc-wrapper mode diagnostics are intercepted at rustc/clippy itself."#;
+
+const HELP_RU: &str = r#"rust-inquisitor — агрессивная обёртка над cargo
 
 Обычный cargo:      warning              / error
 rust-inquisitor:    error (блокирует!)   / fatal error
@@ -68,12 +197,15 @@ rust-inquisitor:    error (блокирует!)   / fatal error
 Переменные окружения:
   RUST_INQUISITOR_ALLOW_WARNINGS=1   не блокировать на предупреждениях
   RUST_INQUISITOR_NO_TOUCH=1         не трогать mtime у .rs (аудит может пропустить кэш)
+  RUST_INQUISITOR_LANG=en|ru         язык сообщений (по умолчанию — язык системы)
 
 Работает аудитом: сперва `cargo check/clippy --message-format=json`,
 и только если там ноль предупреждений и ноль ошибок — исходная команда.
 Для fmt/doc/--version и прочих не-компиляторных команд — прямой проброс в cargo.
-В пассивном rustc-wrapper режиме диагностики перехватываются у самого rustc/clippy."#
-    );
+В пассивном rustc-wrapper режиме диагностики перехватываются у самого rustc/clippy."#;
+
+fn print_help() {
+    eprintln!("{}", pick(HELP_EN, HELP_RU));
 }
 
 fn env_flag(name: &str) -> bool {
@@ -86,7 +218,7 @@ fn env_flag(name: &str) -> bool {
     }
 }
 
-/// Повысить первую строку-префикс: `warning:` -> `error:`, `error:`/`error[` -> `fatal error...`
+/// Escalate the first-line prefix: `warning:` -> `error:`, `error:`/`error[` -> `fatal error...`
 fn escalate_line(line: &str, allow_warnings: bool) -> String {
     let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
     let (indent, rest) = line.split_at(indent_len);
@@ -106,7 +238,7 @@ fn escalate_line(line: &str, allow_warnings: bool) -> String {
     line.to_string()
 }
 
-/// Повысить только первую строку многострочного rendered-диагностики.
+/// Escalate only the first line of a multi-line rendered diagnostic.
 fn escalate_rendered(rendered: &str, allow_warnings: bool) -> String {
     match rendered.find('\n') {
         Some(idx) => format!(
@@ -118,7 +250,7 @@ fn escalate_rendered(rendered: &str, allow_warnings: bool) -> String {
     }
 }
 
-// ---------- минимальный парсер JSON-строки (без внешних крейтов) ----------
+// ---------- minimal JSON string parser (no external crates) ----------
 
 fn parse_json_string_at(s: &str, open_quote: usize) -> Option<(String, usize)> {
     let bytes = s.as_bytes();
@@ -145,7 +277,7 @@ fn parse_json_string_at(s: &str, open_quote: usize) -> Option<(String, usize)> {
                         let hex = s.get(i + 1..i + 5)?;
                         let mut code = u32::from_str_radix(hex, 16).ok()?;
                         i += 4;
-                        // пара суррогатов \uD83D\uDE00
+                        // surrogate pair \uD83D\uDE00
                         if (0xD800..0xDC00).contains(&code)
                             && s[i + 1..].starts_with("\\u")
                             && let Some(hex2) = s.get(i + 3..i + 7)
@@ -177,10 +309,10 @@ fn json_string_field(line: &str, field: &str) -> Option<String> {
     parse_json_string_at(line, idx + marker.len() - 1).map(|(v, _)| v)
 }
 
-/// Главная диагностика в cargo-JSON идёт ПОСЛЕ children: сначала rendered, потом
-/// children с их level=note/help, и только потом главные level/message.
-/// Поэтому для cargo-сообщений level/message берём последнее вхождение.
-/// (В голом rustc-JSON наоборот: message/level идут первыми — там первое.)
+/// In cargo JSON the main diagnostic comes AFTER its children: `rendered`
+/// first, then children with `level=note/help`, and only then the main
+/// `level`/`message`. So for cargo messages take the LAST occurrence.
+/// (Bare rustc JSON is the opposite: message/level come first — there, the first.)
 fn json_string_field_last(line: &str, field: &str) -> Option<String> {
     let marker = format!("\"{field}\":\"");
     let idx = line.rfind(&marker)?;
@@ -205,9 +337,10 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Перемаркировать голую rustc-диагностику (одна JSON-строка): rendered-префикс
-/// `warning:` -> `error:`, `error…` -> `fatal error…`; level у варнинга -> "error",
-/// level у ошибки не трогаем (cargo ждёт валидные уровни rustc).
+/// Re-label one bare rustc diagnostic (one JSON line): rendered prefix
+/// `warning:` -> `error:`, `error…` -> `fatal error…`; a warning's level
+/// becomes "error"; an error's level is left alone (cargo expects valid
+/// rustc levels).
 fn transform_raw_diagnostic(line: &str, allow_warnings: bool) -> String {
     let mut out = line.to_string();
     let marker = "\"rendered\":\"";
@@ -238,7 +371,7 @@ fn transform_raw_diagnostic(line: &str, allow_warnings: bool) -> String {
     out
 }
 
-// ---------- распостроение пассивных режимов ----------
+// ---------- passive mode detection ----------
 
 fn base_name(raw: &str) -> Option<String> {
     let name = Path::new(raw)
@@ -257,9 +390,9 @@ fn is_compiler_name(raw: &str) -> bool {
     )
 }
 
-/// Cargo зовёт враппер как `<wrapper> <rustc> <args…>`, а при clippy — как
-/// `<wrapper> <clippy-driver> <rustc> <args…>`. Плюс запасной вариант: первым
-/// идёт любой путь, вторым — rustc (вложенные врапперы типа sccache).
+/// Cargo calls the wrapper as `<wrapper> <rustc> <args…>`, and under clippy as
+/// `<wrapper> <clippy-driver> <rustc> <args…>`. Fallback: any path first,
+/// rustc second (nested wrappers such as sccache).
 fn is_compiler_wrapper_invocation(args: &[String]) -> bool {
     let Some(first) = args.first() else {
         return false;
@@ -277,7 +410,7 @@ fn is_compiler_wrapper_invocation(args: &[String]) -> bool {
     false
 }
 
-/// Найти настоящий cargo в PATH, пропустив самого себя (шим с именем cargo).
+/// Find the real cargo in PATH, skipping ourselves (the `cargo` shim).
 fn resolve_real_cargo(argv0: &Path) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
     let current_canon = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
@@ -298,31 +431,41 @@ fn resolve_real_cargo(argv0: &Path) -> Option<PathBuf> {
         if let Ok(canon) = candidate.canonicalize()
             && (Some(&canon) == current_canon.as_ref() || Some(&canon) == argv0_canon.as_ref())
         {
-            continue; // это мы сами в PATH — следующий
+            continue; // that is us in PATH — next one
         }
         return Some(candidate);
     }
     None
 }
 
-// ---------- пассивный rustc-wrapper режим ----------
+// ---------- passive rustc-wrapper mode ----------
 
-/// Мы сами вложились в себя (оба ключа rustc-wrapper и rustc-workspace-wrapper
-/// указывают на нас): внешний слой — прозрачный проброс, трансформирует внутренний.
+/// We nested into ourselves (both rustc-wrapper and rustc-workspace-wrapper
+/// point at us): the outer layer passes through transparently, the inner transforms.
 fn is_self_nesting(argv0_name: &str, compiler: &str) -> bool {
     !argv0_name.is_empty() && base_name(compiler).as_deref() == Some(argv0_name)
 }
 
 fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
     let Some((compiler, compiler_args)) = args.split_first() else {
-        eprintln!("error: rust-inquisitor: wrapper mode без компилятора");
+        eprintln!(
+            "{}",
+            pick(
+                "error: rust-inquisitor: wrapper mode without a compiler",
+                "error: rust-inquisitor: wrapper mode без компилятора"
+            )
+        );
         return EXIT_COMPILER_FAILURE;
     };
     if is_self_nesting(argv0_name, compiler) {
         return match Command::new(compiler).args(compiler_args).status() {
             Ok(status) => status.code().unwrap_or(EXIT_COMPILER_FAILURE),
             Err(e) => {
-                eprintln!("error: rust-inquisitor: не смог запустить {compiler}: {e}");
+                if is_russian() {
+                    eprintln!("error: rust-inquisitor: не смог запустить {compiler}: {e}");
+                } else {
+                    eprintln!("error: rust-inquisitor: failed to launch {compiler}: {e}");
+                }
                 EXIT_COMPILER_FAILURE
             }
         };
@@ -332,7 +475,11 @@ fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
     let output = match Command::new(compiler).args(compiler_args).output() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: rust-inquisitor: не смог запустить {compiler}: {e}");
+            if is_russian() {
+                eprintln!("error: rust-inquisitor: не смог запустить {compiler}: {e}");
+            } else {
+                eprintln!("error: rust-inquisitor: failed to launch {compiler}: {e}");
+            }
             return EXIT_COMPILER_FAILURE;
         }
     };
@@ -344,7 +491,7 @@ fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
     let mut errors = 0usize;
     for line in stderr_text.lines() {
         if line.contains("\"$message_type\":\"diagnostic\"") {
-            // Голый rustc-JSON: главная level/message — первые в объекте.
+            // Bare rustc JSON: the main level/message are the first in the object.
             let level = json_string_field(line, "level").unwrap_or_default();
             if level == "warning" {
                 warnings += 1;
@@ -356,7 +503,7 @@ fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
                 eprintln!("{line}");
             }
         } else {
-            // Не-JSON строки (линкер, пробы -vV и т.п.) — честно перемаркировываем.
+            // Non-JSON lines (linker, -vV probes…) are escalated honestly.
             let trimmed = line.trim_start();
             if trimmed.starts_with("warning:") {
                 warnings += 1;
@@ -381,9 +528,9 @@ fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
     0
 }
 
-// ---------- построение аудитной команды ----------
+// ---------- building the audit command ----------
 
-/// Флаги конкретной подкоманды, которые `cargo check` не понимает — выкидываем при аудите.
+/// Per-subcommand flags that `cargo check` does not understand — dropped during the audit.
 const AUDIT_DROP_EXACT: &[&str] = &[
     "--no-run",
     "--no-fail-fast",
@@ -399,7 +546,7 @@ fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
     while i < rest.len() {
         let a = &rest[i];
         if a == "--" {
-            break; // аргументы программы/тест-харнесса аудиту не нужны
+            break; // program/test-harness args are not needed for the audit
         }
         if a == "--message-format" {
             i += 2;
@@ -420,7 +567,7 @@ fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
             i += 1;
             continue;
         }
-        // `--test-threads N` и пр. тестовые флаги после подкоманды не для check
+        // `--test-threads N` and other test flags after the subcommand are not for check
         if sub == "test" && a.starts_with("--test-threads") {
             i += if a.contains('=') { 1 } else { 2 };
             continue;
@@ -446,7 +593,7 @@ fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
     (audit_sub, out)
 }
 
-// ---------- аудит ----------
+// ---------- audit ----------
 
 struct AuditResult {
     warnings: usize,
@@ -454,8 +601,8 @@ struct AuditResult {
     exit_code: i32,
 }
 
-/// Тронуть (mtime, не содержимое) все .rs в src/ проекта — иначе cargo может
-/// вернуть кэшированный Fresh и не прислать предупреждения второй раз подряд.
+/// Touch (mtime only, no content change) every .rs under src/ — otherwise cargo
+/// may return a cached Fresh result and hide warnings on a repeat audit.
 fn touch_local_sources(manifest_dir: &Path) {
     fn walk(dir: &Path) {
         let entries = match std::fs::read_dir(dir) {
@@ -480,7 +627,7 @@ fn touch_local_sources(manifest_dir: &Path) {
     walk(&manifest_dir.join("src"));
 }
 
-/// Меняет mtime файла на сейчас, не трогая содержимое (File::set_times, std).
+/// Set the file's mtime to now without touching its content (File::set_times, std).
 fn filetime_touch(path: &Path) -> io::Result<()> {
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
     let now = std::time::SystemTime::now();
@@ -508,7 +655,7 @@ fn find_manifest_dir(args: &[String]) -> PathBuf {
         }
         i += 1;
     }
-    // Идём вверх от текущей папки до Cargo.toml
+    // Walk up from the current directory to Cargo.toml
     let mut dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     loop {
         if dir.join("Cargo.toml").exists() {
@@ -537,7 +684,11 @@ fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path)
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("[rust-inquisitor] 💀 FATAL: не смог запустить cargo: {e}");
+            if is_russian() {
+                eprintln!("[rust-inquisitor] 💀 FATAL: не смог запустить cargo: {e}");
+            } else {
+                eprintln!("[rust-inquisitor] 💀 FATAL: failed to launch cargo: {e}");
+            }
             return AuditResult {
                 warnings: 0,
                 errors: 0,
@@ -557,7 +708,7 @@ fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path)
 
     let mut warnings = 0usize;
     let mut errors = 0usize;
-    // Диагностики буферим: stderr («Checking…») напечатаем первым, как у cargo.
+    // Diagnostics are buffered: stderr ("Checking…") is printed first, like cargo.
     let mut diagnostics: Vec<String> = Vec::new();
 
     if let Some(stdout) = child.stdout.take() {
@@ -568,7 +719,7 @@ fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path)
                 Err(_) => break,
             };
             if !line.contains("compiler-message") {
-                continue; // compiler-artifact / build-script-executed и пр. — молча мимо
+                continue; // compiler-artifact / build-script-executed etc. — silently skipped
             }
             let level = match json_string_field_last(&line, "level") {
                 Some(l) => l,
@@ -577,7 +728,7 @@ fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path)
             let is_warning = level == "warning";
             let is_error = level.starts_with("error");
             if !is_warning && !is_error {
-                continue; // note/help уже сидят внутри rendered главной диагностики
+                continue; // note/help already live inside the main diagnostic's rendered text
             }
             if is_warning {
                 warnings += 1;
@@ -605,7 +756,7 @@ fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path)
 
     let status = child.wait().expect("wait cargo audit");
     let stderr_text = stderr_handle.join().unwrap_or_default();
-    // Cargo-строки в stderr («error: could not compile…») тоже повышаем.
+    // Cargo's own stderr lines ("error: could not compile…") are escalated too.
     for line in stderr_text.lines() {
         eprintln!("{}", escalate_line(line, allow_warnings));
     }
@@ -624,26 +775,30 @@ fn exec_cargo(args: &[String], cargo_cmd: &Path) -> i32 {
     match Command::new(cargo_cmd).args(args).status() {
         Ok(status) => status.code().unwrap_or(EXIT_FATAL),
         Err(e) => {
-            eprintln!("[rust-inquisitor] 💀 FATAL: не смог запустить cargo: {e}");
+            if is_russian() {
+                eprintln!("[rust-inquisitor] 💀 FATAL: не смог запустить cargo: {e}");
+            } else {
+                eprintln!("[rust-inquisitor] 💀 FATAL: failed to launch cargo: {e}");
+            }
             EXIT_FATAL
         }
     }
 }
 
-// ---------- CLI (явный режим и cargo-шим) ----------
+// ---------- CLI (explicit mode and cargo shim) ----------
 
 fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let mut allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
     let mut i = 0;
 
-    // Ведущие флаги самого инквизитора
+    // Leading flags of the inquisitor itself
     while i < argv.len() {
         match argv[i].as_str() {
             "--allow-warnings" => {
                 allow_warnings = true;
                 i += 1;
             }
-            // В шим-режиме --help/--version — это cargo, не мы: прозрачный проброс.
+            // In shim mode --help/--version belong to cargo, not us: transparent passthrough.
             "--help" | "-h" if argv.len() == 1 && !is_shim => {
                 print_help();
                 return 0;
@@ -657,7 +812,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     }
 
     // `rust-inquisitor cargo build …` == `rust-inquisitor build …`
-    // (в шим-режиме argv — настоящие аргументы cargo, слово cargo там не срезаем)
+    // (in shim mode argv holds real cargo arguments; the word "cargo" is not stripped)
     if !is_shim && i < argv.len() && argv[i] == "cargo" {
         i += 1;
     }
@@ -673,54 +828,91 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let sub = argv[i].clone();
     let rest: Vec<String> = argv[i + 1..].to_vec();
 
-    // Не-компиляторные команды пропускаем аудит и просто пробрасываем.
+    // Non-compiler commands skip the audit and pass straight through.
     if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
         || matches!(sub.as_str(), "--help" | "-h" | "--version" | "-V")
     {
         return exec_cargo(&argv[i..], cargo_cmd);
     }
 
-    // === Аудит ===
+    // === Audit ===
     let audit = run_audit(&sub, &rest, allow_warnings, cargo_cmd);
 
     if audit.errors > 0 {
-        eprintln!(
-            "[rust-inquisitor] 💀 FATAL ERROR: ошибок: {} — дальше не идём. \
-             Предупреждений попутно: {}. Сборка заблокирована.",
-            audit.errors, audit.warnings
-        );
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: ошибок: {} — дальше не идём. \
+                 Предупреждений попутно: {}. Сборка заблокирована.",
+                audit.errors, audit.warnings
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: errors: {} — not going further. \
+                 Warnings along the way: {}. Build blocked.",
+                audit.errors, audit.warnings
+            );
+        }
         return EXIT_FATAL;
     }
 
     if audit.warnings > 0 && !allow_warnings {
-        eprintln!(
-            "[rust-inquisitor] ❌ ERROR: предупреждений: {} — повышены до ОШИБКИ. \
-             Сборка заблокирована. Исправь их (или стыдливо RUST_INQUISITOR_ALLOW_WARNINGS=1).",
-            audit.warnings
-        );
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] ❌ ERROR: предупреждений: {} — повышены до ОШИБКИ. \
+                 Сборка заблокирована. Исправь их (или стыдливо RUST_INQUISITOR_ALLOW_WARNINGS=1).",
+                audit.warnings
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] ❌ ERROR: warnings: {} — escalated to ERRORS. \
+                 Build blocked. Fix them (or shamefully set RUST_INQUISITOR_ALLOW_WARNINGS=1).",
+                audit.warnings
+            );
+        }
         return EXIT_BLOCKED_WARNINGS;
     }
 
     if audit.exit_code != 0 {
-        // cargo упал без диагностик (нет манифеста, сеть, линковка при check и т.п.)
-        eprintln!(
-            "[rust-inquisitor] 💀 FATAL ERROR: cargo-аудит завершился с кодом {}.",
-            audit.exit_code
-        );
+        // cargo failed without diagnostics (no manifest, network, linking in check…)
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: cargo-аудит завершился с кодом {}.",
+                audit.exit_code
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: cargo audit exited with code {}.",
+                audit.exit_code
+            );
+        }
         return audit.exit_code;
     }
 
     if audit.warnings > 0 {
-        eprintln!(
-            "[rust-inquisitor] ⚠️ предупреждений: {} — прощены режимом allow-warnings. \
-             Инквизитор недоволен, но пропускает.",
-            audit.warnings
-        );
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] ⚠️ предупреждений: {} — прощены режимом allow-warnings. \
+                 Инквизитор недоволен, но пропускает.",
+                audit.warnings
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] ⚠️ warnings: {} — forgiven by allow-warnings mode. \
+                 The inquisitor is displeased but lets it through.",
+                audit.warnings
+            );
+        }
     } else {
-        eprintln!("[rust-inquisitor] ✅ чисто: 0 ошибок, 0 предупреждений. Пропускаю к сборке.");
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] ✅ clean: 0 errors, 0 warnings. Passing through to the build.",
+                "[rust-inquisitor] ✅ чисто: 0 ошибок, 0 предупреждений. Пропускаю к сборке."
+            )
+        );
     }
 
-    // === Чисто: запускаем исходную команду по-настоящему ===
+    // === Clean: run the original command for real ===
     exec_cargo(&argv[i..], cargo_cmd)
 }
 
@@ -731,16 +923,16 @@ fn main() {
     let argv0_name = base_name(&argv0.to_string_lossy()).unwrap_or_default();
     let args: Vec<String> = args_os.map(|a| a.to_string_lossy().into_owned()).collect();
 
-    // Явный rustc-wrapper режим: rust-inquisitor --rustc-wrapper-mode <rustc> …
+    // Explicit rustc-wrapper mode: rust-inquisitor --rustc-wrapper-mode <rustc> …
     if args.first().map(String::as_str) == Some("--rustc-wrapper-mode") {
         std::process::exit(run_compiler_wrapper(&args[1..], &argv0_name));
     }
-    // Автоматический rustc-wrapper режим: нас позвал cargo как враппер компилятора.
+    // Automatic rustc-wrapper mode: cargo called us as a compiler wrapper.
     if is_compiler_wrapper_invocation(&args) {
         std::process::exit(run_compiler_wrapper(&args, &argv0_name));
     }
 
-    // Cargo-шим режим: бинарь назван cargo, либо явный флаг.
+    // Cargo shim mode: binary named `cargo`, or the explicit flag.
     let (cli_args, shim): (&[String], bool) =
         if args.first().map(String::as_str) == Some("--cargo-proxy-mode") {
             (&args[1..], true)
@@ -754,7 +946,11 @@ fn main() {
         match resolve_real_cargo(&argv0_path) {
             Some(p) => p,
             None => {
-                eprintln!("[rust-inquisitor] 💀 FATAL: не нашёл настоящий cargo в PATH");
+                if is_russian() {
+                    eprintln!("[rust-inquisitor] 💀 FATAL: не нашёл настоящий cargo в PATH");
+                } else {
+                    eprintln!("[rust-inquisitor] 💀 FATAL: could not find the real cargo in PATH");
+                }
                 std::process::exit(EXIT_FATAL);
             }
         }
@@ -788,19 +984,19 @@ mod tests {
 
     #[test]
     fn raw_diagnostic_warning_becomes_error() {
-        // Порядок полей как у голого rustc: message, level, spans, children…, rendered.
+        // Field order like bare rustc: message, level, spans, children…, rendered.
         let line = r#"{"$message_type":"diagnostic","message":"unused variable","code":{"code":"unused_variables","explanation":null},"level":"warning","spans":[],"children":[{"message":"note text","code":null,"level":"note","spans":[],"children":[],"rendered":null}],"rendered":"warning: unused variable\n --> src/main.rs:2:9\n"}"#;
         let out = transform_raw_diagnostic(line, false);
         assert!(
             out.contains(r#""level":"error""#),
-            "level не повышен: {out}"
+            "level not escalated: {out}"
         );
         let rendered = json_string_field(&out, "rendered").expect("rendered");
         assert!(
             rendered.starts_with("error: unused variable"),
             "rendered: {rendered}"
         );
-        // allow-warnings оставляет всё как было
+        // allow-warnings leaves everything as it was
         let kept = transform_raw_diagnostic(line, true);
         assert!(kept.contains(r#""level":"warning""#));
     }
@@ -811,7 +1007,7 @@ mod tests {
         let out = transform_raw_diagnostic(line, false);
         assert!(
             out.contains(r#""level":"error""#),
-            "level ошибки не трогаем: {out}"
+            "error level untouched: {out}"
         );
         let rendered = json_string_field(&out, "rendered").expect("rendered");
         assert!(
@@ -847,12 +1043,31 @@ mod tests {
         assert!(!is_compiler_wrapper_invocation(&v(&["build", "--release"])));
         assert!(!is_compiler_wrapper_invocation(&v(&["cargo", "build"])));
         assert!(!is_compiler_wrapper_invocation(&v(&[])));
-        // Вложенный сам-вызов (оба wrapper-ключа указывают на нас) — проброс.
+        // Nested self-call (both wrapper keys point at us) — passthrough.
         assert!(is_self_nesting(
             "rust-inquisitor",
             "/path/to/rust-inquisitor"
         ));
         assert!(!is_self_nesting("rust-inquisitor", "rustc"));
         assert!(!is_self_nesting("", "/path/to/rust-inquisitor"));
+    }
+
+    #[test]
+    fn locale_tags_map_to_languages() {
+        use Lang::{En, Ru};
+        assert_eq!(lang_from_tag("ru_RU.UTF-8"), Some(Ru));
+        assert_eq!(lang_from_tag("ru"), Some(Ru));
+        assert_eq!(lang_from_tag("ru-RU"), Some(Ru));
+        assert_eq!(lang_from_tag("RU_ru"), Some(Ru));
+        assert_eq!(lang_from_tag("en_US.UTF-8"), Some(En));
+        assert_eq!(lang_from_tag("en"), Some(En));
+        assert_eq!(lang_from_tag("de_DE.UTF-8"), None);
+        assert_eq!(lang_from_tag(""), None);
+        assert_eq!(lang_from_tag("C"), None);
+        assert_eq!(lang_from_tag("  ru_RU@euro  "), Some(Ru));
+        assert_eq!(lang_from_list("en:ru"), Some(En));
+        assert_eq!(lang_from_list("de:ru_RU"), Some(Ru));
+        assert_eq!(lang_from_list("de:fr"), None);
+        assert_eq!(lang_from_list(":ru"), Some(Ru));
     }
 }

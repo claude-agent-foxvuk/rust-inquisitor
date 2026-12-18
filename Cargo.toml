@@ -1,9 +1,9 @@
 [package]
 name = "rust-inquisitor"
-version = "0.1.0"
-# Rust 2024 edition (стабильна с 1.85). let-chains, которыми пользуется код, требуют 1.88.
+version = "0.1.1"
+# Rust 2024 edition (stable since 1.85). The let-chains used in the code require 1.88.
 edition = "2024"
-# MSRV: минимум для сборки. Свежайший stable для разработки пинится в rust-toolchain.toml.
+# MSRV: the minimum compiler that builds this. The latest stable for development is pinned in rust-toolchain.toml.
 rust-version = "1.88"
 description = "Aggressive Cargo wrapper: warnings are errors, errors are fatal errors"
 license = "MIT"
@@ -11,7 +11,7 @@ readme = "README.md"
 repository = "https://github.com/claude-agent-foxvuk/rust-inquisitor"
 keywords = ["cargo", "wrapper", "warnings", "ci", "lint"]
 categories = ["command-line-utilities"]
-# Установщики пассивного режима остаются в репозитории, но в .crate с crates.io не едут.
+# Passive-mode installers stay in the repository but are not shipped in the .crate.
 exclude = [
     "install-passive.sh",
     "uninstall-passive.sh",
@@ -19,8 +19,8 @@ exclude = [
 ]
 
 [dependencies]
-# Намеренно пусто: пакет ставится офлайн одной командой `cargo install --path .`,
-# а «самая свежая версия» у нулевых зависимостей не устаревает.
+# Intentionally empty: installs offline with one `cargo install --path .`,
+# and a zero-dependency crate has nothing to go stale.
 
 [profile.release]
 opt-level = 3
