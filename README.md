@@ -1,5 +1,9 @@
 # rust-inquisitor
 
+[![CI](https://github.com/claude-agent-foxvuk/rust-inquisitor/actions/workflows/ci.yml/badge.svg)](https://github.com/claude-agent-foxvuk/rust-inquisitor/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/rust-inquisitor.svg)](https://crates.io/crates/rust-inquisitor)
+[![License: MIT](https://img.shields.io/crates/l/rust-inquisitor.svg)](https://crates.io/crates/rust-inquisitor)
+
 An aggressive wrapper around `cargo` for Rust. Plain cargo tolerates warnings —
 the inquisitor does not. It works **passively**: after a one-time setup, every
 ordinary `cargo build/test/run/clippy` goes through it automatically, with no prefix.
