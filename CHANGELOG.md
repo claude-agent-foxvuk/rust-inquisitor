@@ -4,6 +4,33 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-18
+
+### Added
+- `rust-inquisitor doctor`: diagnoses the passive setup — detected language,
+  wrapper keys in the cargo config, shim status, baseline file, relevant
+  environment variables, and whether the passive wrapper is fully configured.
+- `rust-inquisitor completions <bash|zsh|fish|powershell>`: prints a shell
+  completion script for the inquisitor's subcommands and flags.
+- Baseline ratchet for legacy code: `rust-inquisitor baseline` records the
+  current warnings in `.rust-inquisitor-baseline`; afterwards known warnings
+  pass in explicit, shim and passive-wrapper modes while new warnings still
+  block. Fingerprints cover warning level + diagnostic code + file +
+  normalized message text (line numbers are ignored, so unrelated edits do
+  not churn the baseline). Errors are never baselined.
+  `RUST_INQUISITOR_NO_BASELINE=1` opts out,
+  `RUST_INQUISITOR_BASELINE` overrides the file location.
+- Audit coverage: the `nextest` subcommand is audited via `check --all-targets`,
+  and `doc` audits rustdoc warnings (`rust-inquisitor doc`).
+- Demo projects (`clean`, `warn`, `error`, `clippywarn`) under `demo/` in
+  the repository.
+- README badges for CI status, the crates.io version and the MIT license.
+
+### Changed
+- Windows shim setup falls back to copying the binary when symlink creation
+  fails — no administrator rights or Developer Mode needed; uninstall
+  removes copied shims as well.
+
 ## [0.1.2] - 2026-12-18
 
 ### Added
@@ -16,7 +43,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`~/.local/bin/rust-inquisitor-shim/cargo` plus rc-file PATH blocks).
   No repository clone or shell scripts needed.
 - `CHANGELOG.md` (this file).
-- README badges for CI status, the crates.io version and the MIT license.
 
 ### Changed
 - Shell installers (`install-passive.sh`, `uninstall-passive.sh`) now print

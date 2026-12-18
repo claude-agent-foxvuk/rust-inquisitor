@@ -33,7 +33,9 @@ const EXIT_FATAL: i32 = 101;
 /// Compiler-failure code in rustc-wrapper mode (like rustc itself on errors).
 const EXIT_COMPILER_FAILURE: i32 = 1;
 
-const COMPILE_SUBCOMMANDS: &[&str] = &["build", "check", "clippy", "test", "run", "bench"];
+const COMPILE_SUBCOMMANDS: &[&str] = &[
+    "build", "check", "clippy", "test", "run", "bench", "nextest", "doc",
+];
 
 // ---------- interface language (system locale) ----------
 
@@ -151,6 +153,9 @@ Passive setup built into the binary (no scripts needed):
   rust-inquisitor install-passive --mode shim   # cargo shim first in PATH
   rust-inquisitor install-passive --mode both   # both (usually redundant)
   rust-inquisitor uninstall-passive             # remove what was installed
+  rust-inquisitor doctor                        # diagnose the passive setup
+  rust-inquisitor completions bash|zsh|fish|powershell   # print shell completions
+  rust-inquisitor baseline                        # record current warnings as known
 
 Exit codes:
   0    clean: no errors, no warnings
@@ -161,6 +166,8 @@ Environment variables:
   RUST_INQUISITOR_ALLOW_WARNINGS=1   do not block on warnings
   RUST_INQUISITOR_NO_TOUCH=1         do not touch .rs mtimes (audit may miss a warm cache)
   RUST_INQUISITOR_LANG=en|ru         message language (default: system locale)
+  RUST_INQUISITOR_NO_BASELINE=1        ignore .rust-inquisitor-baseline if present
+  RUST_INQUISITOR_BASELINE=path        baseline file (default: <project>/.rust-inquisitor-baseline)
 
 How it works: audit-first — `cargo check/clippy --message-format=json` runs first,
 and the real command runs only with zero warnings and zero errors.
@@ -200,6 +207,9 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor install-passive --mode shim   # шим cargo в PATH
   rust-inquisitor install-passive --mode both   # и то и другое (обычно избыточно)
   rust-inquisitor uninstall-passive             # снять установленное
+  rust-inquisitor doctor                        # диагностика пассивной установки
+  rust-inquisitor completions bash|zsh|fish|powershell   # автодополнение шелла
+  rust-inquisitor baseline                        # записать текущие варнинги как известные
 
 Коды выхода:
   0    чисто: ни ошибок, ни предупреждений
@@ -210,6 +220,8 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   RUST_INQUISITOR_ALLOW_WARNINGS=1   не блокировать на предупреждениях
   RUST_INQUISITOR_NO_TOUCH=1         не трогать mtime у .rs (аудит может пропустить кэш)
   RUST_INQUISITOR_LANG=en|ru         язык сообщений (по умолчанию — язык системы)
+  RUST_INQUISITOR_NO_BASELINE=1        игнорировать .rust-inquisitor-baseline
+  RUST_INQUISITOR_BASELINE=path        файл baseline (по умолчанию: <проект>/.rust-inquisitor-baseline)
 
 Работает аудитом: сперва `cargo check/clippy --message-format=json`,
 и только если там ноль предупреждений и ноль ошибок — исходная команда.
@@ -483,6 +495,11 @@ fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
         };
     }
     let allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&find_manifest_dir(&[])))
+    };
 
     let output = match Command::new(compiler).args(compiler_args).output() {
         Ok(o) => o,
@@ -506,8 +523,24 @@ fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
             // Bare rustc JSON: the main level/message are the first in the object.
             let level = json_string_field(line, "level").unwrap_or_default();
             if level == "warning" {
-                warnings += 1;
-                eprintln!("{}", transform_raw_diagnostic(line, allow_warnings));
+                if is_rustc_summary_diagnostic(line) {
+                    eprintln!("{line}");
+                    continue;
+                }
+                let fp = diagnostic_fingerprint(
+                    "warning",
+                    &diagnostic_code(line),
+                    &json_string_field(line, "file_name").unwrap_or_default(),
+                    &json_string_field(line, "message").unwrap_or_default(),
+                );
+                let known = baseline.as_ref().is_some_and(|set| set.contains(&fp));
+                if !known {
+                    warnings += 1;
+                }
+                eprintln!(
+                    "{}",
+                    transform_raw_diagnostic(line, allow_warnings || known)
+                );
             } else if level.starts_with("error") {
                 errors += 1;
                 eprintln!("{}", transform_raw_diagnostic(line, allow_warnings));
@@ -550,11 +583,17 @@ const AUDIT_DROP_EXACT: &[&str] = &[
     "--ignored",
     "--exact",
     "--keep-going",
+    "--open",
 ];
 
 fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
     let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
+    // `cargo nextest run …` audits as a plain `check`; skip its "run" token.
+    let mut i = if sub == "nextest" && rest.first().map(String::as_str) == Some("run") {
+        1
+    } else {
+        0
+    };
     while i < rest.len() {
         let a = &rest[i];
         if a == "--" {
@@ -580,9 +619,35 @@ fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
             continue;
         }
         // `--test-threads N` and other test flags after the subcommand are not for check
-        if sub == "test" && a.starts_with("--test-threads") {
+        if (sub == "test" || sub == "nextest") && a.starts_with("--test-threads") {
             i += if a.contains('=') { 1 } else { 2 };
             continue;
+        }
+        // nextest-only flags that `cargo check` does not understand
+        if sub == "nextest" {
+            if matches!(
+                a.as_str(),
+                "--no-capture" | "--nocapture" | "--hide-progress-bar"
+            ) {
+                i += 1;
+                continue;
+            }
+            if matches!(
+                a.as_str(),
+                "--reporter"
+                    | "--failure-output"
+                    | "--success-output"
+                    | "--status-level"
+                    | "--final-status-level"
+            ) || a.starts_with("--reporter=")
+                || a.starts_with("--failure-output=")
+                || a.starts_with("--success-output=")
+                || a.starts_with("--status-level=")
+                || a.starts_with("--final-status-level=")
+            {
+                i += if a.contains('=') { 1 } else { 2 };
+                continue;
+            }
         }
         out.push(a.clone());
         i += 1;
@@ -592,10 +657,14 @@ fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
             out.push("--message-format=json".to_string());
             "clippy".to_string()
         }
-        "test" | "bench" => {
+        "test" | "bench" | "nextest" => {
             out.push("--all-targets".to_string());
             out.push("--message-format=json".to_string());
             "check".to_string()
+        }
+        "doc" => {
+            out.push("--message-format=json".to_string());
+            "doc".to_string()
         }
         _ => {
             out.push("--message-format=json".to_string());
@@ -605,12 +674,76 @@ fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
     (audit_sub, out)
 }
 
+// ---------- warning fingerprints / baseline (ratchet) ----------
+
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The `"code"` of a diagnostic (`"code":{"code":"unused_variables",…}`), or "".
+fn diagnostic_code(line: &str) -> String {
+    let marker = "\"code\":{\"code\":\"";
+    let Some(idx) = line.find(marker) else {
+        return String::new();
+    };
+    parse_json_string_at(line, idx + marker.len() - 1)
+        .map(|(v, _)| v)
+        .unwrap_or_default()
+}
+
+/// Stable fingerprint of a warning: level + code + file + normalized first
+/// message line. Line numbers are deliberately ignored so unrelated edits
+/// do not churn the baseline.
+fn diagnostic_fingerprint(level: &str, code: &str, file: &str, message: &str) -> String {
+    let first = message.lines().next().unwrap_or("");
+    let norm: String = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{:016x}", fnv1a64(&format!("{level}|{code}|{file}|{norm}")))
+}
+
+/// Bare rustc JSON ends with a summary diagnostic ("1 warning emitted", no
+/// code and no spans) — not a real warning; never count or escalate it.
+fn is_rustc_summary_diagnostic(line: &str) -> bool {
+    let msg = json_string_field(line, "message").unwrap_or_default();
+    let msg = msg.trim();
+    diagnostic_code(line).is_empty()
+        && json_string_field(line, "file_name").is_none()
+        && (msg.ends_with("warning emitted") || msg.ends_with("warnings emitted"))
+}
+
+fn load_baseline(path: &Path) -> Option<std::collections::HashSet<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(
+        text.lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn baseline_path_for(manifest_dir: &Path) -> PathBuf {
+    match env::var_os("RUST_INQUISITOR_BASELINE").filter(|v| !v.is_empty()) {
+        Some(v) => PathBuf::from(v),
+        None => manifest_dir.join(".rust-inquisitor-baseline"),
+    }
+}
+
 // ---------- audit ----------
 
 struct AuditResult {
+    /// Warnings not present in the baseline (these block).
     warnings: usize,
+    /// Warnings matched by the baseline (these pass).
+    known_warnings: usize,
     errors: usize,
     exit_code: i32,
+    /// Fingerprints of all warnings seen (for `baseline` generation).
+    fingerprints: Vec<String>,
 }
 
 /// Touch (mtime only, no content change) every .rs under src/ — otherwise cargo
@@ -679,7 +812,14 @@ fn find_manifest_dir(args: &[String]) -> PathBuf {
     }
 }
 
-fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path) -> AuditResult {
+fn run_audit(
+    sub: &str,
+    rest: &[String],
+    allow_warnings: bool,
+    cargo_cmd: &Path,
+    baseline: Option<&std::collections::HashSet<String>>,
+    quiet: bool,
+) -> AuditResult {
     let (audit_sub, audit_args) = build_audit_args(sub, rest);
 
     if !env_flag("RUST_INQUISITOR_NO_TOUCH") {
@@ -703,8 +843,10 @@ fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path)
             }
             return AuditResult {
                 warnings: 0,
+                known_warnings: 0,
                 errors: 0,
                 exit_code: EXIT_FATAL,
+                fingerprints: Vec::new(),
             };
         }
     };
@@ -719,7 +861,9 @@ fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path)
     };
 
     let mut warnings = 0usize;
+    let mut known_warnings = 0usize;
     let mut errors = 0usize;
+    let mut fingerprints: Vec<String> = Vec::new();
     // Diagnostics are buffered: stderr ("Checking…") is printed first, like cargo.
     let mut diagnostics: Vec<String> = Vec::new();
 
@@ -742,20 +886,34 @@ fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path)
             if !is_warning && !is_error {
                 continue; // note/help already live inside the main diagnostic's rendered text
             }
+            let mut known = false;
             if is_warning {
-                warnings += 1;
+                let fp = diagnostic_fingerprint(
+                    "warning",
+                    &diagnostic_code(&line),
+                    &json_string_field(&line, "file_name").unwrap_or_default(),
+                    &json_string_field_last(&line, "message").unwrap_or_default(),
+                );
+                known = baseline.is_some_and(|set| set.contains(&fp));
+                if known {
+                    known_warnings += 1;
+                } else {
+                    warnings += 1;
+                }
+                fingerprints.push(fp);
             } else {
                 errors += 1;
             }
+            let effective_allow = allow_warnings || known;
             match json_string_field(&line, "rendered") {
                 Some(rendered) if !rendered.is_empty() => {
-                    diagnostics.push(escalate_rendered(&rendered, allow_warnings));
+                    diagnostics.push(escalate_rendered(&rendered, effective_allow));
                 }
                 _ => {
                     let msg = json_string_field_last(&line, "message").unwrap_or_default();
                     let label = if is_error {
                         "fatal error"
-                    } else if allow_warnings {
+                    } else if effective_allow {
                         "warning"
                     } else {
                         "error"
@@ -769,17 +927,21 @@ fn run_audit(sub: &str, rest: &[String], allow_warnings: bool, cargo_cmd: &Path)
     let status = child.wait().expect("wait cargo audit");
     let stderr_text = stderr_handle.join().unwrap_or_default();
     // Cargo's own stderr lines ("error: could not compile…") are escalated too.
-    for line in stderr_text.lines() {
-        eprintln!("{}", escalate_line(line, allow_warnings));
-    }
-    for d in &diagnostics {
-        eprint!("{d}");
+    if !quiet {
+        for line in stderr_text.lines() {
+            eprintln!("{}", escalate_line(line, allow_warnings));
+        }
+        for d in &diagnostics {
+            eprint!("{d}");
+        }
     }
 
     AuditResult {
         warnings,
+        known_warnings,
         errors,
         exit_code: status.code().unwrap_or(EXIT_FATAL),
+        fingerprints,
     }
 }
 
@@ -800,7 +962,9 @@ fn exec_cargo(args: &[String], cargo_cmd: &Path) -> i32 {
 // ---------- built-in passive installer ----------
 
 const WRAPPER_MARKER: &str = "# >>> rust-inquisitor passive (managed by install-passive.sh)";
+#[allow(dead_code)] // rc-file code below is Unix-only
 const SHIM_MARKER: &str = "# >>> rust-inquisitor cargo shim (managed by install-passive.sh)";
+#[allow(dead_code)]
 const SHIM_END: &str = "# <<< rust-inquisitor cargo shim";
 const WRAPPER_KEYS: [&str; 2] = ["rustc-wrapper", "rustc-workspace-wrapper"];
 
@@ -998,6 +1162,7 @@ fn remove_wrapper_lines(config: &str, needle: &str) -> String {
     text
 }
 
+#[allow(dead_code)] // Unix rc files only
 fn append_shim_block(rc: &str, shim_dir: &str) -> String {
     if rc.lines().any(|l| l == SHIM_MARKER) {
         return rc.to_string();
@@ -1016,6 +1181,7 @@ fn append_shim_block(rc: &str, shim_dir: &str) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn remove_shim_block(rc: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let mut skip = false;
@@ -1306,30 +1472,46 @@ fn do_install_shim(exe: &str) -> bool {
             return false;
         }
     }
-    if let Err(e) = make_shim_link(Path::new(exe), &link) {
-        if is_russian() {
-            eprintln!(
-                "[rust-inquisitor] 💀 FATAL: не смог создать симлинк {}: {e}",
-                link.display()
-            );
-            eprintln!(
-                "         На Windows нужны права администратора или режим разработчика; проще — режим wrapper: rust-inquisitor install-passive"
-            );
-        } else {
-            eprintln!(
-                "[rust-inquisitor] 💀 FATAL: failed to create the {} symlink: {e}",
-                link.display()
-            );
-            eprintln!(
-                "         On Windows this needs administrator rights or Developer Mode; the wrapper mode is easier: rust-inquisitor install-passive"
-            );
+    match make_shim_link(Path::new(exe), &link) {
+        Ok(()) => {
+            if is_russian() {
+                eprintln!("[rust-inquisitor] шим: {} -> {}", link.display(), exe);
+            } else {
+                eprintln!("[rust-inquisitor] shim: {} -> {}", link.display(), exe);
+            }
         }
-        return false;
-    }
-    if is_russian() {
-        eprintln!("[rust-inquisitor] шим: {} -> {}", link.display(), exe);
-    } else {
-        eprintln!("[rust-inquisitor] shim: {} -> {}", link.display(), exe);
+        Err(e) => {
+            // Symlinks need privileges on some platforms (Windows) — copy instead.
+            match std::fs::copy(exe, &link) {
+                Ok(_) => {
+                    if is_russian() {
+                        eprintln!(
+                            "[rust-inquisitor] шим: {} — бинарь скопирован (симлинк не удался: {e})",
+                            link.display()
+                        );
+                    } else {
+                        eprintln!(
+                            "[rust-inquisitor] shim: {} — binary copied (symlink failed: {e})",
+                            link.display()
+                        );
+                    }
+                }
+                Err(copy_err) => {
+                    if is_russian() {
+                        eprintln!(
+                            "[rust-inquisitor] 💀 FATAL: не смог создать шим {}: симлинк: {e}, копия: {copy_err}",
+                            link.display()
+                        );
+                    } else {
+                        eprintln!(
+                            "[rust-inquisitor] 💀 FATAL: failed to create the {} shim: symlink: {e}, copy: {copy_err}",
+                            link.display()
+                        );
+                    }
+                    return false;
+                }
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -1489,7 +1671,7 @@ fn do_uninstall_shim() -> bool {
         return false;
     };
     let link = dir.join("cargo");
-    if std::fs::symlink_metadata(&link).is_ok_and(|md| md.file_type().is_symlink()) {
+    if std::fs::symlink_metadata(&link).is_ok_and(|md| !md.is_dir()) {
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {
                 if is_russian() {
@@ -1615,6 +1797,400 @@ fn uninstall_passive(args: &[String]) -> i32 {
     0
 }
 
+// ---------- doctor / completions / baseline ----------
+
+fn find_on_path(exe: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    env::split_paths(&path_var)
+        .map(|d| d.join(exe))
+        .find(|c| c.is_file())
+}
+
+fn doctor(_args: &[String]) -> i32 {
+    let exe = exe_path_string();
+    println!("rust-inquisitor {}", env!("CARGO_PKG_VERSION"));
+    if is_russian() {
+        println!("язык интерфейса: ru (русский)");
+        println!("бинарь: {exe}");
+    } else {
+        println!("interface language: en (English)");
+        println!("binary: {exe}");
+    }
+    let cargo_exe_name = if cfg!(windows) { "cargo.exe" } else { "cargo" };
+    match find_on_path(cargo_exe_name) {
+        Some(p) => {
+            if is_russian() {
+                println!("cargo в PATH: {}", p.display());
+            } else {
+                println!("cargo on PATH: {}", p.display());
+            }
+        }
+        None => {
+            if is_russian() {
+                println!("cargo в PATH: НЕ НАЙДЕН");
+            } else {
+                println!("cargo on PATH: NOT FOUND");
+            }
+        }
+    }
+
+    let mut ours_count = 0usize;
+    match cargo_home_dir() {
+        Some(home) => {
+            let cfg = home.join("config.toml");
+            if is_russian() {
+                println!("конфиг cargo: {}", cfg.display());
+            } else {
+                println!("cargo config: {}", cfg.display());
+            }
+            let config = std::fs::read_to_string(&cfg).unwrap_or_default();
+            for key in WRAPPER_KEYS {
+                let (label, is_ours) = match key_state(&config, key, &exe) {
+                    KeyState::Free => (
+                        if is_russian() {
+                            "не задан".to_string()
+                        } else {
+                            "not set".to_string()
+                        },
+                        false,
+                    ),
+                    KeyState::Ours => (
+                        if is_russian() {
+                            "наш (этот бинарь)".to_string()
+                        } else {
+                            "ours (this binary)".to_string()
+                        },
+                        true,
+                    ),
+                    KeyState::Other(v) => (
+                        if is_russian() {
+                            format!("чужой: {v}")
+                        } else {
+                            format!("foreign: {v}")
+                        },
+                        false,
+                    ),
+                };
+                if is_ours {
+                    ours_count += 1;
+                }
+                println!("  {key}: {label}");
+            }
+        }
+        None => {
+            if is_russian() {
+                println!("конфиг cargo: неизвестен (задай HOME или CARGO_HOME)");
+            } else {
+                println!("cargo config: unknown (set HOME or CARGO_HOME)");
+            }
+        }
+    }
+
+    match shim_dir() {
+        Some(dir) => {
+            let link = dir.join("cargo");
+            let first_in_path = env::var_os("PATH")
+                .and_then(|pv| env::split_paths(&pv).next())
+                .is_some_and(|first| first == dir);
+            if is_russian() {
+                println!(
+                    "шим: {} ({})",
+                    dir.display(),
+                    if first_in_path {
+                        "первый в PATH"
+                    } else {
+                        "не первый в PATH"
+                    }
+                );
+            } else {
+                println!(
+                    "shim: {} ({})",
+                    dir.display(),
+                    if first_in_path {
+                        "first in PATH"
+                    } else {
+                        "not first in PATH"
+                    }
+                );
+            }
+            match std::fs::read_link(&link) {
+                Ok(target) => println!("  {} -> {}", link.display(), target.display()),
+                Err(_) => {
+                    if link.exists() {
+                        if is_russian() {
+                            println!("  {} (скопированный бинарь)", link.display());
+                        } else {
+                            println!("  {} (copied binary)", link.display());
+                        }
+                    } else if is_russian() {
+                        println!("  {} (шима нет)", link.display());
+                    } else {
+                        println!("  {} (no shim link)", link.display());
+                    }
+                }
+            }
+        }
+        None => {
+            if is_russian() {
+                println!("шим: неизвестен (задай HOME)");
+            } else {
+                println!("shim: unknown (set HOME)");
+            }
+        }
+    }
+
+    let bp = baseline_path_for(&find_manifest_dir(&[]));
+    match load_baseline(&bp) {
+        Some(set) => {
+            if is_russian() {
+                println!("baseline: {} ({} отпечатков)", bp.display(), set.len());
+            } else {
+                println!("baseline: {} ({} fingerprints)", bp.display(), set.len());
+            }
+        }
+        None => {
+            if is_russian() {
+                println!("baseline: нет ({})", bp.display());
+            } else {
+                println!("baseline: none ({})", bp.display());
+            }
+        }
+    }
+
+    let yes_no = |on: bool| -> &'static str {
+        match (is_russian(), on) {
+            (true, true) => "да",
+            (true, false) => "нет",
+            (false, true) => "yes",
+            (false, false) => "no",
+        }
+    };
+    if is_russian() {
+        println!(
+            "окружение: allow-warnings={}, no-touch={}, no-baseline={}",
+            yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
+            yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
+            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE"))
+        );
+    } else {
+        println!(
+            "environment: allow-warnings={}, no-touch={}, no-baseline={}",
+            yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
+            yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
+            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE"))
+        );
+    }
+
+    match ours_count {
+        2 => {
+            if is_russian() {
+                println!("passive wrapper: АКТИВЕН — оба ключа указывают на этот бинарь");
+            } else {
+                println!("passive wrapper: ACTIVE — both keys point at this binary");
+            }
+        }
+        1 => {
+            if is_russian() {
+                println!(
+                    "passive wrapper: настроен частично (1 из 2 ключей) — добей: rust-inquisitor install-passive"
+                );
+            } else {
+                println!(
+                    "passive wrapper: partially configured (1 of 2 keys) — complete it: rust-inquisitor install-passive"
+                );
+            }
+        }
+        _ => {
+            if is_russian() {
+                println!(
+                    "passive wrapper: не настроен — включить: rust-inquisitor install-passive"
+                );
+            } else {
+                println!(
+                    "passive wrapper: not configured — enable: rust-inquisitor install-passive"
+                );
+            }
+        }
+    }
+    0
+}
+
+const COMP_BASH: &str = r##"_rust_inquisitor() {
+    local cur prev
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline --allow-warnings --help --version"
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "$subs" -- "$cur") )
+        return
+    fi
+    case "$prev" in
+        --mode) COMPREPLY=( $(compgen -W "wrapper shim both" -- "$cur") ); return ;;
+        completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") ); return ;;
+        --manifest-path|--binary) COMPREPLY=( $(compgen -f -- "$cur") ); return ;;
+    esac
+    COMPREPLY=( $(compgen -f -- "$cur") )
+}
+complete -F _rust_inquisitor rust-inquisitor
+"##;
+
+const COMP_ZSH: &str = r##"#compdef rust-inquisitor
+_rust_inquisitor() {
+  local -a subs
+  subs=(
+    'build:build the project'
+    'check:check without building'
+    'clippy:run clippy'
+    'test:run tests'
+    'run:build and run'
+    'bench:run benchmarks'
+    'nextest:run tests with nextest'
+    'doc:build documentation'
+    'install-passive:set up passive mode'
+    'uninstall-passive:remove passive mode'
+    'doctor:diagnose the passive setup'
+    'completions:print shell completions'
+    'baseline:record current warnings as known'
+    '--allow-warnings:forgive warnings'
+    '--help:show help'
+    '--version:show version'
+  )
+  _arguments -C '1:subcommand:_values "subcommand" $subs' '*::arg:_files'
+}
+_rust_inquisitor "$@"
+"##;
+
+const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline"
+complete -c rust-inquisitor -n "__fish_seen_subcommand_from install-passive uninstall-passive" -l mode -r -f -a "wrapper shim both"
+complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
+complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
+complete -c rust-inquisitor -l manifest-path -rF -d "Path to Cargo.toml"
+complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary"
+"##;
+
+const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','--allow-warnings','--help','--version')
+    $subs -like "$wordToComplete*" | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+"##;
+
+fn completion_script(shell: &str) -> Option<&'static str> {
+    match shell {
+        "bash" => Some(COMP_BASH),
+        "zsh" => Some(COMP_ZSH),
+        "fish" => Some(COMP_FISH),
+        "powershell" | "pwsh" => Some(COMP_POWERSHELL),
+        _ => None,
+    }
+}
+
+fn completions(args: &[String]) -> i32 {
+    let shell = args.first().map(String::as_str).unwrap_or("");
+    match completion_script(shell) {
+        Some(script) => {
+            print!("{script}");
+            0
+        }
+        None => {
+            if is_russian() {
+                eprintln!("error: неизвестная оболочка: {shell}");
+                eprintln!("Использование: rust-inquisitor completions bash|zsh|fish|powershell");
+            } else {
+                eprintln!("error: unknown shell: {shell}");
+                eprintln!("Usage: rust-inquisitor completions bash|zsh|fish|powershell");
+            }
+            2
+        }
+    }
+}
+
+fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
+    let (sub, rest): (&str, Vec<String>) = if args.first().map(String::as_str) == Some("clippy") {
+        ("clippy", args[1..].to_vec())
+    } else {
+        ("build", args.to_vec())
+    };
+    let dir = find_manifest_dir(&rest);
+    let audit = run_audit(sub, &rest, true, cargo_cmd, None, true);
+
+    if audit.errors > 0 {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: ошибок: {} — baseline не записываю, сначала почини ошибки.",
+                audit.errors
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: errors: {} — not writing a baseline, fix the errors first.",
+                audit.errors
+            );
+        }
+        return EXIT_FATAL;
+    }
+    if audit.exit_code != 0 {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: cargo-аудит завершился с кодом {}.",
+                audit.exit_code
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: cargo audit exited with code {}.",
+                audit.exit_code
+            );
+        }
+        return audit.exit_code;
+    }
+
+    let mut fps = audit.fingerprints.clone();
+    fps.sort();
+    fps.dedup();
+    let path = baseline_path_for(&dir);
+    let mut text = String::from(
+        "# rust-inquisitor baseline v1: warning fingerprints (level|code|file|message).\n\
+         # Regenerate with: rust-inquisitor baseline\n",
+    );
+    for fp in &fps {
+        text.push_str(fp);
+        text.push('\n');
+    }
+    match std::fs::write(&path, text) {
+        Ok(()) => {
+            if is_russian() {
+                eprintln!(
+                    "[rust-inquisitor] ✅ baseline записан: {} известных предупреждений -> {}",
+                    fps.len(),
+                    path.display()
+                );
+            } else {
+                eprintln!(
+                    "[rust-inquisitor] ✅ baseline written: {} known warning(s) -> {}",
+                    fps.len(),
+                    path.display()
+                );
+            }
+            0
+        }
+        Err(e) => {
+            if is_russian() {
+                eprintln!(
+                    "[rust-inquisitor] 💀 FATAL: не смог записать {}: {e}",
+                    path.display()
+                );
+            } else {
+                eprintln!(
+                    "[rust-inquisitor] 💀 FATAL: failed to write {}: {e}",
+                    path.display()
+                );
+            }
+            EXIT_FATAL
+        }
+    }
+}
+
 // ---------- CLI (explicit mode and cargo shim) ----------
 
 fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
@@ -1665,6 +2241,15 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     if sub == "uninstall-passive" {
         return uninstall_passive(&rest);
     }
+    if sub == "doctor" {
+        return doctor(&rest);
+    }
+    if sub == "completions" {
+        return completions(&rest);
+    }
+    if sub == "baseline" {
+        return baseline_command(&rest, cargo_cmd);
+    }
 
     // Non-compiler commands skip the audit and pass straight through.
     if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
@@ -1674,7 +2259,20 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     }
 
     // === Audit ===
-    let audit = run_audit(&sub, &rest, allow_warnings, cargo_cmd);
+    let manifest_dir = find_manifest_dir(&rest);
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    let audit = run_audit(
+        &sub,
+        &rest,
+        allow_warnings,
+        cargo_cmd,
+        baseline.as_ref(),
+        false,
+    );
 
     if audit.errors > 0 {
         if is_russian() {
@@ -1691,6 +2289,20 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             );
         }
         return EXIT_FATAL;
+    }
+
+    if audit.known_warnings > 0 && audit.warnings > 0 {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] ⚠️ известных предупреждений (baseline): {}",
+                audit.known_warnings
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] ⚠️ known warnings (baseline): {}",
+                audit.known_warnings
+            );
+        }
     }
 
     if audit.warnings > 0 && !allow_warnings {
@@ -1738,6 +2350,18 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 "[rust-inquisitor] ⚠️ warnings: {} — forgiven by allow-warnings mode. \
                  The inquisitor is displeased but lets it through.",
                 audit.warnings
+            );
+        }
+    } else if audit.known_warnings > 0 {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] ⚠️ предупреждений: {} — все известные (записаны в baseline). Пропускаю.",
+                audit.known_warnings
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] ⚠️ warnings: {} — all known (recorded in the baseline). Passing through.",
+                audit.known_warnings
             );
         }
     } else {
@@ -2029,5 +2653,85 @@ mod tests {
         let (_, bin) =
             parse_passive_args(&v(&["--binary", "/x/rust-inquisitor"]), PassiveMode::Both).unwrap();
         assert_eq!(bin.as_deref(), Some("/x/rust-inquisitor"));
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_normalized() {
+        assert_eq!(fnv1a64(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64("a"), 0xaf63_dc4c_8601_ec8c);
+        let a = diagnostic_fingerprint(
+            "warning",
+            "unused_variables",
+            "src/main.rs",
+            "unused variable: `x`",
+        );
+        let b = diagnostic_fingerprint(
+            "warning",
+            "unused_variables",
+            "src/main.rs",
+            "  unused   variable: `x`  \nsecond line ignored",
+        );
+        assert_eq!(a, b, "whitespace/line-tail normalized");
+        let c = diagnostic_fingerprint(
+            "warning",
+            "unused_variables",
+            "src/main.rs",
+            "unused variable: `y`",
+        );
+        assert_ne!(a, c, "different message -> different fingerprint");
+    }
+
+    #[test]
+    fn audit_args_cover_nextest_and_doc() {
+        let v = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let (sub, args) = build_audit_args("nextest", &v(&["run", "--release", "--no-capture"]));
+        assert_eq!(sub, "check");
+        assert!(args.contains(&"--all-targets".to_string()), "{args:?}");
+        assert!(!args.contains(&"run".to_string()), "{args:?}");
+        assert!(!args.contains(&"--no-capture".to_string()), "{args:?}");
+        assert!(args.contains(&"--release".to_string()), "{args:?}");
+
+        let (sub, args) = build_audit_args("doc", &v(&["--no-deps", "--open"]));
+        assert_eq!(sub, "doc");
+        assert!(!args.contains(&"--open".to_string()), "{args:?}");
+        assert!(args.contains(&"--no-deps".to_string()), "{args:?}");
+        assert!(
+            args.contains(&"--message-format=json".to_string()),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn completions_cover_all_shells() {
+        for sh in ["bash", "zsh", "fish", "powershell"] {
+            let s = completion_script(sh).expect(sh);
+            assert!(s.contains("rust-inquisitor"), "{sh}");
+            assert!(s.contains("nextest"), "{sh}");
+            assert!(s.contains("baseline"), "{sh}");
+        }
+        assert!(completion_script("tcsh").is_none());
+    }
+
+    #[test]
+    fn baseline_file_parsing() {
+        let path = std::env::temp_dir().join(format!(
+            "rust-inquisitor-baseline-test-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "# comment\n\nabc123\n  def456  \n#another\n").unwrap();
+        let set = load_baseline(&path).expect("load");
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("abc123"));
+        assert!(set.contains("def456"));
+        let _ = std::fs::remove_file(&path);
+        assert!(load_baseline(&path).is_none());
+    }
+
+    #[test]
+    fn rustc_summary_diagnostic_detected() {
+        let summary = r#"{"$message_type":"diagnostic","message":"1 warning emitted","code":null,"level":"warning","spans":[],"children":[],"rendered":"warning: 1 warning emitted\n"}"#;
+        assert!(is_rustc_summary_diagnostic(summary));
+        let real = r#"{"$message_type":"diagnostic","message":"unused variable: `x`","code":{"code":"unused_variables"},"level":"warning","spans":[{"file_name":"src/main.rs"}],"children":[],"rendered":"warning: unused\n"}"#;
+        assert!(!is_rustc_summary_diagnostic(real));
     }
 }

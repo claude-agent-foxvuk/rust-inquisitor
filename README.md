@@ -103,7 +103,7 @@ rust-inquisitor run --bin app
 rust-inquisitor cargo build        # the word "cargo" is optional and stripped
 ```
 
-Audited subcommands: `build`, `check`, `clippy`, `test`, `run`, `bench`.
+Audited subcommands: `build`, `check`, `clippy`, `test`, `run`, `bench`, `nextest` (audited via `check --all-targets`), `doc` (rustdoc warnings included).
 Everything else (`fmt`, `doc`, `--version`, `new`, …) passes through to cargo directly.
 
 Quick check on a throwaway project with an unused variable:
@@ -173,10 +173,37 @@ Warnings then stay warnings and do not block the build. Errors are still fatal.
 Other variable: `RUST_INQUISITOR_NO_TOUCH=1` — do not touch `.rs` mtimes
 (a repeat audit against a warm cache may then miss already-seen warnings).
 
+## Doctor, completions and baseline
+
+`rust-inquisitor doctor` prints how the passive setup looks from the binary's
+point of view: detected language, wrapper keys in the cargo config, shim
+status, baseline, relevant environment variables, and whether the passive
+wrapper is fully configured.
+
+Shell completions: `rust-inquisitor completions bash|zsh|fish|powershell`
+prints a completion script — save it and source it from your shell rc file.
+
+### Baseline (ratchet for legacy code)
+
+If a project has warnings you cannot fix yet, record them once:
+
+```bash
+rust-inquisitor baseline   # writes <project>/.rust-inquisitor-baseline
+rust-inquisitor build      # known warnings pass; NEW warnings still block
+```
+
+Fingerprints match on warning level + diagnostic code + file + normalized
+message text (line numbers are ignored), so unrelated edits do not churn the
+baseline. Errors are never baselined. In passive wrapper mode the same file
+is honored. `RUST_INQUISITOR_NO_BASELINE=1` disables the ratchet,
+`RUST_INQUISITOR_BASELINE=/path` points at a custom file. Regenerate with
+`rust-inquisitor baseline` (or `rust-inquisitor baseline clippy`) after
+fixing code.
+
 ## Limitations
 
 - The passive wrapper only sees what rustc/clippy-driver compiles: `cargo doc`
-  (rustdoc) and manifest warnings are invisible to it; use the shim or explicit mode for those.
+  (rustdoc) and manifest warnings are invisible to it; use the shim or explicit mode (`rust-inquisitor doc` audits rustdoc too) for those.
 - Build-script output (`println!` from build.rs) is not a compiler diagnostic and is not blocked in any mode.
 - In "only `rustc-wrapper`" mode (workspace slot taken by another wrapper), run
   `cargo clean` once per project when enabling: that key alone does not reset the cache.
@@ -186,6 +213,18 @@ Other variable: `RUST_INQUISITOR_NO_TOUCH=1` — do not touch `.rs` mtimes
   original command itself (which then honestly dies with code 101).
 - IDEs (rust-analyzer etc.) may set their own wrappers/environment — passivity is
   guaranteed primarily for terminal cargo and CI.
+
+## Demo projects
+
+The repository ships tiny fixtures under `demo/` (`clean`, `warn`, `error`, `clippywarn`):
+
+```bash
+rust-inquisitor build --manifest-path demo/clean/Cargo.toml      # ✅ exit 0
+rust-inquisitor build --manifest-path demo/warn/Cargo.toml       # ❌ exit 2
+rust-inquisitor build --manifest-path demo/error/Cargo.toml      # 💀 exit 101
+rust-inquisitor baseline --manifest-path demo/warn/Cargo.toml    # record the warning
+rust-inquisitor build --manifest-path demo/warn/Cargo.toml       # ✅ now passes (known)
+```
 
 ## Development
 
