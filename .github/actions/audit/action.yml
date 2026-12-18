@@ -17,6 +17,10 @@ inputs:
     description: Honour a committed .rust-inquisitor-baseline
     default: "true"
     required: false
+  sarif:
+    description: Write rust-inquisitor.sarif and upload it to code scanning (caller job needs security-events write permission)
+    default: "false"
+    required: false
   version:
     description: rust-inquisitor version to install (blank = latest)
     default: ""
@@ -24,7 +28,16 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Cache rust-inquisitor binary
+      id: cache-bin
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/bin/rust-inquisitor
+          ~/.cargo/bin/rust-inquisitor.exe
+        key: rust-inquisitor-${{ runner.os }}-${{ inputs.version || 'latest' }}
     - name: Install rust-inquisitor
+      if: steps.cache-bin.outputs.cache-hit != 'true'
       shell: bash
       run: |
         if [ -n "${{ inputs.version }}" ]; then
@@ -37,8 +50,17 @@ runs:
       env:
         RUST_INQUISITOR_NO_BASELINE: ${{ inputs.baseline == 'true' && '0' || '1' }}
       run: |
-        if [ "${{ inputs.strict }}" = "true" ]; then
-          rust-inquisitor --strict ${{ inputs.command }} ${{ inputs.args }}
-        else
-          RUST_INQUISITOR_STRICT=0 rust-inquisitor ${{ inputs.command }} ${{ inputs.args }}
+        SARIF_FLAG=""
+        if [ "${{ inputs.sarif }}" = "true" ]; then
+          SARIF_FLAG="--sarif=rust-inquisitor.sarif"
         fi
+        if [ "${{ inputs.strict }}" = "true" ]; then
+          rust-inquisitor $SARIF_FLAG --strict ${{ inputs.command }} ${{ inputs.args }}
+        else
+          RUST_INQUISITOR_STRICT=0 rust-inquisitor $SARIF_FLAG ${{ inputs.command }} ${{ inputs.args }}
+        fi
+    - name: Upload SARIF to code scanning
+      if: ${{ always() && inputs.sarif == 'true' }}
+      uses: actions/upload-sarif@v3
+      with:
+        sarif_file: rust-inquisitor.sarif

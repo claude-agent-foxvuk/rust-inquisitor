@@ -4,6 +4,26 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- The installer now manages the `build.rustdoc` key alongside both wrapper keys (and `uninstall-passive` removes it; foreign values are never clobbered), so `cargo doc` warnings are intercepted in passive mode out of the box.
+- `doctor --json` prints a machine-readable snapshot (version, rustc path/version, wrapper/rustdoc/shim state, effective strict/github); text `doctor` also shows the rustc version and whether the crab is armed.
+- GitHub Action: `sarif` input writes a SARIF report and uploads it to code scanning (even when the audit step fails); the installed binary is cached via `actions/cache`.
+- Prebuilt release binaries (Linux/macOS/Windows) with `SHA256SUMS.txt` are published to GitHub Releases on every version tag — no local compile needed.
+- Internal split into two modules: `helper` (language, project config, installer, doctor, completions, baseline plumbing) and `destroyer` (audit engine, escalation, wrapper interception, strict injection, reporting, crab).
+
+### Changed
+
+- The default audit now runs through `cargo build` instead of `cargo check`, so linker warnings (`warning: …` from ld/lld) are caught and blocked too; the real command afterwards is a cache hit (`Fresh`), so it costs little.
+- Inherited `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` are sanitized for audit runs: `-A warnings` and `--cap-lints …` tokens are stripped, so pre-silenced warnings can no longer sneak past the audit (strict force-warn flags are then applied on top).
+- The baseline always lives at the workspace root (one baseline per workspace tree), even when commands run from a member crate.
+
+### Removed
+
+- `install-passive.sh` / `uninstall-passive.sh` shell scripts — the built-in `install-passive` / `uninstall-passive` commands replace them. Config marker comments dropped the script mention; pre-0.2.0 markers are still recognised on uninstall.
+
 ## [0.1.6] - 2026-12-18
 
 ### Added

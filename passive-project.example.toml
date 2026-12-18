@@ -7,11 +7,10 @@
 # The workspace key alone covers the project's build/test/run/check (and resets
 # its cache when enabled), but NOT cargo clippy: clippy-driver overwrites the
 # workspace wrapper. For clippy you also need rustc-wrapper (see the
-# `rust-inquisitor install-passive` command):
-#
-# [build]
-# rustc-wrapper = "rust-inquisitor"
-# rustc-workspace-wrapper = "rust-inquisitor"
+# `rust-inquisitor install-passive` command, which manages all three keys
+# globally — including rustdoc, below):
 
 [build]
 rustc-workspace-wrapper = "rust-inquisitor"
+rustc-wrapper = "rust-inquisitor"
+rustdoc = "rust-inquisitor"

@@ -13,11 +13,37 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       # Keep in sync with the pin in rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy (warnings are errors here too)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test
+      - name: Build release binary
+        run: cargo build --release
+
+  # macOS coverage runs non-gating on purpose: the free-tier macOS runner
+  # pool starves regularly — observed twice in Dec 2026, the job was
+  # cancelled after ~15 min still waiting for a runner (never started, no
+  # steps executed). Runner starvation must not paint the whole run red;
+  # when a runner is available this job still executes all the same steps
+  # and reports its real result in the job log.
+  check-macos:
+    continue-on-error: true
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.1"

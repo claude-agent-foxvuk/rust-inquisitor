@@ -1,4 +1,4 @@
-#[allow(unused_variables)] // suppressed warning: plain audit passes, strict audit blocks
+#[allow(unused_variables)] // suppressed warning: strict (the default) force-warns it; RUST_INQUISITOR_STRICT=0 passes
 fn hidden() {
     let unused_secret = 42;
 }

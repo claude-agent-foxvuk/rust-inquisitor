@@ -42,6 +42,26 @@ and the binary does not start (for `run`/`test` — literally does not start).
 | **Passive (wrapper)** — recommended | plain `cargo build …` after setup | blocked, cargo exit `101` | ⚠️ cargo renders diagnostics itself and keeps the original label, but counts the escalated warning as an error and fails the build ("due to 1 previous error") | ✅ (when both keys are set, see below) |
 | **Passive (shim)** | plain `cargo build …`, binary named `cargo` and first in PATH | blocked, exit `2` | ✅ exactly as in the table | ✅ clippy audit |
 
+## What's new in 0.2.0
+
+- **Audits link.** The default audit branch now runs `cargo build` instead of
+  `cargo check`, so linker warnings (`warning: …` from ld/lld) block too.
+- **RUSTFLAGS sanitization.** Inherited `-A warnings` / `--cap-lints …` are
+  stripped for the audit child; pre-silenced warnings can't sneak past.
+- **One baseline per workspace.** The baseline always lives at the workspace
+  root, even when you run from a member crate.
+- **`install-passive` manages `build.rustdoc`** too, and `uninstall-passive`
+  removes it. `doctor --json` emits a machine-readable snapshot; text
+  `doctor` also shows the rustc version and the crab's state.
+- **GitHub Action+**: `sarif: "true"` uploads findings to code scanning; the
+  binary is cached between runs.
+- **Prebuilt binaries** for Linux/macOS/Windows are attached to each GitHub
+  Release (grab `rust-inquisitor-<version>-<target>.tar.gz`, verify it against
+  `SHA256SUMS.txt`, unpack) — no local compile needed.
+- The legacy `./install-passive.sh` / `./uninstall-passive.sh` scripts are
+  **removed**; the built-in commands replace them (0.1.x installs with the old
+  marker comments still uninstall cleanly).
+
 ## Passive setup (cargo wrapper config)
 
 After `cargo install rust-inquisitor`, the binary can set itself up — no clone needed:
@@ -50,33 +70,33 @@ After `cargo install rust-inquisitor`, the binary can set itself up — no clone
 rust-inquisitor install-passive
 ```
 
-Equivalently, from a clone of the [GitHub repository](https://github.com/claude-agent-foxvuk/rust-inquisitor):
-
-```bash
-# builds the binary with the pinned toolchain and writes the config:
-./install-passive.sh --build
-# or, if the binary is already installed (cargo install rust-inquisitor):
-./install-passive.sh
-```
+From a clone: build with the pinned toolchain (`cargo build --release`)
+and point the installer at the result with
+`rust-inquisitor install-passive --binary ./target/release/rust-inquisitor`.
+(The standalone `./install-passive.sh` helpers were removed in 0.2.0 — the
+built-in commands above fully replace them.)
 
 The installer:
 
-- Writes both keys to `$CARGO_HOME/config.toml` (usually `~/.cargo/config.toml`, with a backup):
+- Writes all three keys to `$CARGO_HOME/config.toml` (usually `~/.cargo/config.toml`, with a backup):
   ```toml
   [build]
   rustc-wrapper = "/path/to/rust-inquisitor"
   rustc-workspace-wrapper = "/path/to/rust-inquisitor"
+  rustdoc = "/path/to/rust-inquisitor"
   ```
-  Both keys are needed: `rustc-workspace-wrapper` resets the workspace cache when
-  enabled (already-built artifacts with warnings get rebuilt and blocked), and
+  All three matter: `rustc-workspace-wrapper` resets the workspace cache when
+  enabled (already-built artifacts with warnings get rebuilt and blocked),
   `rustc-wrapper` additionally covers `clippy-driver` (otherwise `cargo clippy`
-  overwrites the workspace wrapper and the inquisitor is skipped).
+  overwrites the workspace wrapper and the inquisitor is skipped), and
+  `rustdoc` makes `cargo doc` diagnostics pass through the inquisitor too
+  (managed by the installer since 0.2.0; add it by hand for manual setups).
 - Never clobbers other wrappers: if `rustc-wrapper` is already taken (e.g. by
   sccache), it installs only the free key and warns about that mode's limitations.
 - After that, nothing needs to be launched: every `cargo build/test/run/clippy`
-  from anywhere goes through the inquisitor. Undo with `rust-inquisitor uninstall-passive` (or `./uninstall-passive.sh` from a clone).
+  from anywhere goes through the inquisitor. Undo with `rust-inquisitor uninstall-passive`.
 
-The same manually — just add the two keys above to config.toml, or only for one
+The same manually — just add the keys above to config.toml, or only for one
 project in its `.cargo/config.toml` (see `passive-project.example.toml` in the
 repository; cargo reads config from the current directory upwards, so run cargo
 from inside the project).
@@ -85,8 +105,6 @@ from inside the project).
 
 ```bash
 rust-inquisitor install-passive --mode shim
-# equivalently, from a repository clone:
-./install-passive.sh --mode shim
 ```
 
 Places a `cargo` symlink (`~/.local/bin/rust-inquisitor-shim/cargo` → the binary)
@@ -144,8 +162,14 @@ framing (audit verdicts and `--help`) is translated.
 
 ## How it works
 
-- **Explicit mode and shim (audit-first).** First runs `cargo check` (or
-  `cargo clippy` for clippy) with your flags and `--message-format=json`.
+- **Explicit mode and shim (audit-first).** First runs `cargo build` (or
+  `cargo clippy` for clippy, `cargo check --all-targets` for test/bench) with
+  your flags and `--message-format=json`. Auditing through a real build means
+  **linker warnings** (`warning: …` from ld/lld) are caught too — `check`
+  never links and cannot see them; the original command afterwards is `Fresh`.
+  Inherited `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` are sanitized for the
+  audit (`-A warnings` and `--cap-lints …` are stripped), so pre-silenced
+  warnings cannot sneak past.
   Diagnostics are re-labelled (`warning:` → `error:`, `error:` → `fatal error:`).
   Errors → exit 101, warnings → exit 2, and in both cases the original command
   **does not run at all**. Local `.rs` files are "touched" (mtime only) beforehand
@@ -246,8 +270,8 @@ with `RUST_INQUISITOR_STRICT=0`. The passive wrapper reads the same
 config, so strictness can be a property of the repository.
 
 Passive rustdoc: cargo has no rustdoc-wrapper hook, but it does have
-`build.rustdoc`. Point it at the binary manually (the installer does not
-manage this key; `doctor` shows its state):
+`build.rustdoc`. `install-passive` manages this key since 0.2.0 (`doctor`
+shows its state); for manual setups point it at the binary:
 
 ```toml
 [build]
@@ -272,14 +296,17 @@ prints a completion script — save it and source it from your shell rc file.
 If a project has warnings you cannot fix yet, record them once:
 
 ```bash
-rust-inquisitor baseline   # writes <project>/.rust-inquisitor-baseline
+rust-inquisitor baseline   # writes <workspace-root>/.rust-inquisitor-baseline
 rust-inquisitor build      # known warnings pass; NEW warnings still block
 ```
 
 Fingerprints match on warning level + diagnostic code + file + normalized
 message text (line numbers are ignored), so unrelated edits do not churn the
-baseline. Errors are never baselined. In passive wrapper mode the same file
-is honored. `RUST_INQUISITOR_NO_BASELINE=1` disables the ratchet,
+baseline. Errors are never baselined. The file always lives at the
+workspace root (one baseline per workspace tree, even when you run from a
+member directory); a `baseline = "…"` project-config key or
+`RUST_INQUISITOR_BASELINE` overrides it. In passive wrapper mode the same
+file is honored. `RUST_INQUISITOR_NO_BASELINE=1` disables the ratchet,
 `RUST_INQUISITOR_BASELINE=/path` points at a custom file. Regenerate with
 `rust-inquisitor baseline` (or `rust-inquisitor baseline clippy`) after
 fixing code. `rust-inquisitor baseline --prune` removes fingerprints of
@@ -288,7 +315,7 @@ warnings you have already fixed, keeping the baseline lean.
 ## GitHub Action
 
 ```yaml
-- uses: claude-agent-foxvuk/rust-inquisitor/.github/actions/audit@v0.1.6
+- uses: claude-agent-foxvuk/rust-inquisitor/.github/actions/audit@v0.2.0
   with:
     command: clippy
     strict: "true"
@@ -296,14 +323,18 @@ warnings you have already fixed, keeping the baseline lean.
 
 Inputs: `command` (cargo subcommand, default `clippy`), `args` (extra
 arguments), `strict` (default `"true"`), `baseline` (default `"true"` —
-a committed `.rust-inquisitor-baseline` is honoured), and `version`
-(rust-inquisitor version to install; blank = latest).
+a committed `.rust-inquisitor-baseline` is honoured), `sarif` (default
+`"false"` — write `rust-inquisitor.sarif` and upload it to code scanning;
+the caller job needs the `security-events: write` permission), and
+`version` (rust-inquisitor version to install; blank = latest). The
+installed binary is cached between runs (keyed by OS + version).
 
 ## Limitations
 
 - The passive wrapper sees rustc/clippy-driver compilations; manifest warnings
   are invisible to it (explicit/shim audits count them). Rustdoc warnings
-  need the manual `build.rustdoc` opt-in described under "Project config".
+  are covered when `build.rustdoc` points at the binary (the installer
+  manages it since 0.2.0; see "Project config").
 - Cargo's own warnings are counted in explicit/shim audits (unused manifest keys, `cargo::warning=`
   from build scripts, future-incompatibility notices) and can be baselined; the passive wrapper
   cannot see them. Plain `println!` output from build.rs is not a warning and is never blocked.
@@ -311,8 +342,8 @@ a committed `.rust-inquisitor-baseline` is honoured), and `version`
   `cargo clean` once per project when enabling: that key alone does not reset the cache.
 - In "only `rustc-workspace-wrapper`" mode (sccache in the rustc slot), `cargo clippy`
   does not inherit the inquisitor — clippy-driver overwrites the workspace wrapper.
-- The explicit audit goes through `check`, so linker errors are caught by the
-  original command itself (which then honestly dies with code 101).
+- The explicit audit goes through `cargo build` (linker warnings included);
+  the original command runs only after a clean audit, and is then a cache hit.
 - IDEs (rust-analyzer etc.) may set their own wrappers/environment — passivity is
   guaranteed primarily for terminal cargo and CI.
 
