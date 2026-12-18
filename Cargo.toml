@@ -12,6 +12,12 @@ repository = "https://github.com/claude-agent-foxvuk/rust-inquisitor"
 homepage = "https://github.com/claude-agent-foxvuk/rust-inquisitor"
 keywords = ["cargo", "wrapper", "warnings", "ci", "lint"]
 categories = ["command-line-utilities"]
+# Установщики пассивного режима остаются в репозитории, но в .crate с crates.io не едут.
+exclude = [
+    "install-passive.sh",
+    "uninstall-passive.sh",
+    "passive-project.example.toml",
+]
 
 [dependencies]
 # Намеренно пусто: пакет ставится офлайн одной командой `cargo install --path .`,
