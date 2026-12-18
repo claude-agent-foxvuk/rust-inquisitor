@@ -50,6 +50,10 @@ jobs:
   release:
     name: publish GitHub Release
     needs: build
+    # Publish whatever legs built. The macOS leg can be cancelled by runner
+    # starvation (free-tier pool); that must not skip the whole release —
+    # a missing leg can be added later by re-running its failed job.
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -58,7 +62,10 @@ jobs:
           merge-multiple: true
       - name: Checksums
         working-directory: dist
-        run: sha256sum *.tar.gz > SHA256SUMS.txt
+        run: |
+          ls -la
+          test -n "$(ls *.tar.gz 2>/dev/null)" || { echo "no artifacts were built"; exit 1; }
+          sha256sum *.tar.gz > SHA256SUMS.txt
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,4 +73,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --title "rust-inquisitor $GITHUB_REF_NAME" \
-            --generate-notes
+            --generate-notes \
+          || gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber

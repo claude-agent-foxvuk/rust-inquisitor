@@ -461,14 +461,21 @@ pub(crate) fn strict_force_warn_flags(clippy: bool) -> Vec<String> {
 pub(crate) fn strict_rustflags_env(clippy: bool) -> (String, String) {
     let flags = strict_force_warn_flags(clippy);
     if let Ok(existing) = env::var("CARGO_ENCODED_RUSTFLAGS") {
-        let mut joined = existing;
+        // Sanitize first: appending force-warn flags to a value that still
+        // carries `-A warnings` would resurrect the muffling, because the
+        // caller sets this over the earlier sanitized value.
+        let (clean, _) = sanitize_rustflags_value(&existing.replace('\u{1f}', " "));
+        let mut joined = clean.replace(' ', "\u{1f}");
         for flag in &flags {
-            joined.push('\u{1f}');
+            if !joined.is_empty() {
+                joined.push('\u{1f}');
+            }
             joined.push_str(flag);
         }
         ("CARGO_ENCODED_RUSTFLAGS".to_string(), joined)
     } else if let Ok(existing) = env::var("RUSTFLAGS") {
-        let mut joined = existing;
+        let (clean, _) = sanitize_rustflags_value(&existing);
+        let mut joined = clean;
         if !joined.is_empty() && !joined.ends_with(' ') {
             joined.push(' ');
         }
@@ -629,6 +636,67 @@ pub(crate) fn crab_seed() -> u64 {
 }
 
 /// (first eaten code-line index, how many code lines) for a file.
+/// The crab's portrait, left in place of the devoured lines (and printed
+/// on a successful bite).
+pub(crate) const CRAB_ART: [&str; 3] = ["  \\    //", "   (o)(o)", "  /|    |\\"];
+/// December variant: the crab in its pompom hat (its pompom season).
+pub(crate) const CRAB_ART_XMAS: [&str; 4] = ["      o", "  \\    //", "   (o)(o)", "  /|    |\\"];
+
+/// Month (1-12) from days since the Unix epoch (civil-from-days).
+pub(crate) fn month_from_days(days: i64) -> i64 {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    if mp < 10 { mp + 3 } else { mp - 9 }
+}
+
+pub(crate) fn is_december_month(days: i64) -> bool {
+    month_from_days(days) == 12
+}
+
+/// The crab dresses up in December.
+pub(crate) fn crab_is_december() -> bool {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    is_december_month(days)
+}
+
+pub(crate) fn crab_art_lines() -> &'static [&'static str] {
+    if crab_is_december() {
+        &CRAB_ART_XMAS
+    } else {
+        &CRAB_ART
+    }
+}
+
+/// Lines the crab leaves in place of the eaten ones: its portrait in
+/// comments, the devoured count and the byte-exact restore command.
+pub(crate) fn crab_replacement_lines(count: usize, bak: &Path, path: &Path) -> Vec<String> {
+    let mut out: Vec<String> = vec![
+        pick(
+            &format!("// 🦀 THE CRAB ATE LINES HERE 🦀 ({count} line(s) eaten)"),
+            &format!("// 🦀 КРАБ СЪЕЛ ЗДЕСЬ СТРОКИ 🦀 (съедено строк: {count})"),
+        )
+        .to_string(),
+    ];
+    for art in crab_art_lines() {
+        out.push(format!("// {art}"));
+    }
+    out.push(
+        pick(
+            &format!("// restore: mv {} {}", bak.display(), path.display()),
+            &format!("// вернуть: mv {} {}", bak.display(), path.display()),
+        )
+        .to_string(),
+    );
+    out
+}
+
 pub(crate) fn crab_eat_plan(code_lines: usize, seed: u64) -> Option<(usize, usize)> {
     if code_lines == 0 {
         return None;
@@ -721,24 +789,9 @@ pub(crate) fn maybe_crab(manifest_dir: &Path) {
             };
             let first = code_idx[rel_start];
             let last = code_idx[rel_start + count - 1];
-            let marker = pick(
-                &format!(
-                    "// 🦀 nom nom — {count} line(s) eaten by the crab. Byte-exact original: {} | Restore: mv {} {}",
-                    bak.display(),
-                    bak.display(),
-                    path.display()
-                ),
-                &format!(
-                    "// 🦀 ном-ном — съедено крабом строк: {count}. Байт-в-байт оригинал: {} | Вернуть: mv {} {}",
-                    bak.display(),
-                    bak.display(),
-                    path.display()
-                ),
-            )
-            .to_string();
-            let mut new_lines: Vec<&str> = lines[..first].to_vec();
-            new_lines.push(&marker);
-            new_lines.extend_from_slice(&lines[last + 1..]);
+            let mut new_lines: Vec<String> = lines[..first].iter().map(|s| s.to_string()).collect();
+            new_lines.extend(crab_replacement_lines(count, &bak, path));
+            new_lines.extend(lines[last + 1..].iter().map(|s| s.to_string()));
             let mut new_text = new_lines.join("\n");
             if text.ends_with('\n') {
                 new_text.push('\n');
@@ -766,6 +819,9 @@ pub(crate) fn maybe_crab(manifest_dir: &Path) {
                     bak.display(),
                     path.display()
                 );
+            }
+            for art_line in crab_art_lines() {
+                eprintln!("  {art_line}");
             }
             return;
         }

@@ -116,6 +116,7 @@ Passive modes (nothing to launch):
        [build]
        rustc-wrapper = "/path/to/rust-inquisitor"
        rustc-workspace-wrapper = "/path/to/rust-inquisitor"
+       rustdoc = "/path/to/rust-inquisitor"
      in $CARGO_HOME/config.toml — install-passive writes it for you.
      (cargo passes the rustc path as the first argument, so the mode is
       detected automatically; the workspace key also resets the cache when
@@ -182,6 +183,7 @@ rust-inquisitor:    error (блокирует!)   / fatal error
        [build]
        rustc-wrapper = "/path/to/rust-inquisitor"
        rustc-workspace-wrapper = "/path/to/rust-inquisitor"
+       rustdoc = "/path/to/rust-inquisitor"
      в $CARGO_HOME/config.toml — install-passive прописывает сам.
      (cargo сам передаёт путь к rustc первым аргументом — режим определится;
       workspace-ключ заодно сбрасывает кэш при включении, а rustc-ключ
@@ -498,7 +500,7 @@ pub(crate) fn find_workspace_root(start: &Path) -> PathBuf {
     let mut dir = Some(start);
     while let Some(d) = dir {
         if let Ok(text) = std::fs::read_to_string(d.join("Cargo.toml"))
-            && text.lines().any(|l| l.trim() == "[workspace]")
+            && text.lines().any(|l| l.trim().starts_with("[workspace]"))
         {
             return d.to_path_buf();
         }

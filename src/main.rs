@@ -177,6 +177,25 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 audit.errors, audit.warnings
             );
         }
+        const EPITAPHS_EN: [&str; 4] = [
+            "here lies a build, slain by its own errors",
+            "requiescat in pace, little compilation",
+            "it compiled bravely; it compiled once",
+            "ashes to ashes, errors to fatal",
+        ];
+        const EPITAPHS_RU: [&str; 4] = [
+            "здесь покоится сборка, сражённая собственными ошибками",
+            "покойся с миром, маленькая компиляция",
+            "она честно пыталась скомпилироваться",
+            "прах к праху, ошибки к fatal",
+        ];
+        eprintln!(
+            "🪦 {}",
+            pick(
+                EPITAPHS_EN[(audit.errors as usize) % 4],
+                EPITAPHS_RU[(audit.errors as usize) % 4]
+            )
+        );
         return EXIT_FATAL;
     }
 
@@ -649,6 +668,13 @@ mod tests {
                 "non-strict {sub}: {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn december_detection() {
+        assert!(is_december_month(11_316)); // 2000-12-25
+        assert!(!is_december_month(10_957)); // 2000-01-01
+        assert!(is_december_month(20_805)); // 2026-12-18
     }
 
     #[test]

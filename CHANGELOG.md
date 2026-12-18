@@ -4,6 +4,19 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-18
+
+### Added
+
+- 🦀 The crab now leaves its portrait: eaten lines are replaced with an ASCII crab comment block (devoured count + the byte-exact restore command) and the crab prints itself on a successful bite. In December it wears a pompom hat.
+
+### Fixed
+
+- Strict-mode RUSTFLAGS injection now sanitizes the inherited value first; previously `-A warnings` inside `CARGO_ENCODED_RUSTFLAGS` could survive into strict audits (the appended force-warn value overwrote the sanitized one) and muffle lints outside the key groups.
+- Workspace-root detection also matches `[workspace] # comment` headers.
+- `--help` passive-config snippets now show the `rustdoc` key the installer manages.
+- CI: macOS is covered by darwin cross-compile checks on ubuntu (the free macOS runner pool starves — jobs were cancelled after ~15 min on the 0.1.5/0.1.6/0.2.0 runs, and a cancelled job fails the run despite `continue-on-error`); the release workflow now publishes whatever legs built instead of skipping the release when one leg is cancelled.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

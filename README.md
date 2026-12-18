@@ -42,9 +42,12 @@ and the binary does not start (for `run`/`test` — literally does not start).
 | **Passive (wrapper)** — recommended | plain `cargo build …` after setup | blocked, cargo exit `101` | ⚠️ cargo renders diagnostics itself and keeps the original label, but counts the escalated warning as an error and fails the build ("due to 1 previous error") | ✅ (when both keys are set, see below) |
 | **Passive (shim)** | plain `cargo build …`, binary named `cargo` and first in PATH | blocked, exit `2` | ✅ exactly as in the table | ✅ clippy audit |
 
-## What's new in 0.2.0
+## What's new in 0.2.x
 
-- **Audits link.** The default audit branch now runs `cargo build` instead of
+- **0.2.1:** the crab leaves its ASCII portrait in place of the eaten lines
+  (and prints it — with a pompom hat in December); strict RUSTFLAGS and
+  CI/release hardening fixes.
+- **0.2.0 — audits link.** The default audit branch now runs `cargo build` instead of
   `cargo check`, so linker warnings (`warning: …` from ld/lld) block too.
 - **RUSTFLAGS sanitization.** Inherited `-A warnings` / `--cap-lints …` are
   stripped for the audit child; pre-silenced warnings can't sneak past.

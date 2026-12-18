@@ -32,27 +32,24 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-  # macOS coverage runs non-gating on purpose: the free-tier macOS runner
-  # pool starves regularly — observed twice in Dec 2026, the job was
-  # cancelled after ~15 min still waiting for a runner (never started, no
-  # steps executed). Runner starvation must not paint the whole run red;
-  # when a runner is available this job still executes all the same steps
-  # and reports its real result in the job log.
-  check-macos:
-    continue-on-error: true
-    runs-on: macos-latest
+  # macOS coverage without a macOS runner. The free-tier macOS pool starves:
+  # jobs get cancelled after ~15 min still waiting for a runner (observed on
+  # the 0.1.5, 0.1.6 and 0.2.0 runs), and `continue-on-error` does NOT
+  # neutralize a cancelled job — the run still concludes failure (observed
+  # 2026-12-18, run #50323169929). `cargo check` needs no linker, so both
+  # Apple targets cross-compile fine on ubuntu-latest. Real macOS execution
+  # still happens in the release workflow whenever a runner is available.
+  check-darwin:
+    name: check (darwin cross-compile)
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.1"
-          components: rustfmt, clippy
-      - name: Format check
-        run: cargo fmt --check
-      - name: Clippy (warnings are errors here too)
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Unit tests
-        run: cargo test
-      - name: Build release binary
-        run: cargo build --release
+          targets: x86_64-apple-darwin, aarch64-apple-darwin
+      - name: Check x86_64-apple-darwin
+        run: cargo check --locked --target x86_64-apple-darwin
+      - name: Check aarch64-apple-darwin
+        run: cargo check --locked --target aarch64-apple-darwin
