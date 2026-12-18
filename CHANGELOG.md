@@ -4,6 +4,19 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-18
+
+### Added
+
+- Strict mode (`--strict` / `RUST_INQUISITOR_STRICT=1`): the audit covers `--all-targets` (tests/examples/benches block a plain build too), `clippy::pedantic` is force-warned for clippy audits, and key rustc lint groups (`unused`, `nonstandard-style`, `rust-2024-compatibility`, `rust-2018-idioms`, `deprecated`) are force-warned during the audit so `#[allow(...)]` cannot hide them. The passive wrapper honours the env var by injecting the same flags.
+- Cargo's own warnings (unused manifest keys, `cargo::warning=` from build scripts, future-incompatibility notices) now count like compiler warnings in explicit/shim audits and can be recorded in the baseline.
+- `doctor` reports the strict-mode state; shell completions learned `--strict`.
+- New demo projects: `demo/cargowarn`, `demo/allowwarn`, `demo/pedanticwarn`.
+
+### Changed
+
+- Behaviour: projects with manifest keys cargo warns about, or build scripts emitting `cargo::warning=`, previously passed the audit — they now block (exit 2) until fixed or baselined.
+
 ## [0.1.3] - 2026-12-18
 
 ### Added

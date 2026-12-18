@@ -104,7 +104,7 @@ rust-inquisitor cargo build        # the word "cargo" is optional and stripped
 ```
 
 Audited subcommands: `build`, `check`, `clippy`, `test`, `run`, `bench`, `nextest` (audited via `check --all-targets`), `doc` (rustdoc warnings included).
-Everything else (`fmt`, `doc`, `--version`, `new`, …) passes through to cargo directly.
+Everything else (`fmt`, `--version`, `new`, …) passes through to cargo directly.
 
 Quick check on a throwaway project with an unused variable:
 
@@ -173,6 +173,34 @@ Warnings then stay warnings and do not block the build. Errors are still fatal.
 Other variable: `RUST_INQUISITOR_NO_TOUCH=1` — do not touch `.rs` mtimes
 (a repeat audit against a warm cache may then miss already-seen warnings).
 
+## Strict mode
+
+```bash
+rust-inquisitor --strict build
+rust-inquisitor --strict clippy
+RUST_INQUISITOR_STRICT=1 rust-inquisitor build
+```
+
+Strict mode tightens the audit further:
+
+- the audit covers `--all-targets`, so warnings in tests, examples and
+  benches block a plain `build` too;
+- for `clippy`, the `clippy::pedantic` group is force-warned;
+- key rustc lint groups (`unused`, `nonstandard-style`,
+  `rust-2024-compatibility`, `rust-2018-idioms`, `deprecated`) are
+  force-warned (`--force-warn`) during the audit, so `#[allow(...)]` in
+  the code cannot hide them from the inquisitor.
+
+In passive wrapper mode `RUST_INQUISITOR_STRICT=1` injects the same
+`--force-warn` flags (plus `clippy::pedantic` under clippy-driver) into
+real compilations. Record strict findings with `rust-inquisitor
+baseline` under the same strict settings.
+
+Cargo's own warnings — unused manifest keys, `cargo::warning=` output
+from build scripts, future-incompatibility notices — always count like
+compiler warnings in explicit/shim audits (no strict mode needed) and
+can be recorded in the baseline. The passive wrapper cannot see them.
+
 ## Doctor, completions and baseline
 
 `rust-inquisitor doctor` prints how the passive setup looks from the binary's
@@ -204,7 +232,9 @@ fixing code.
 
 - The passive wrapper only sees what rustc/clippy-driver compiles: `cargo doc`
   (rustdoc) and manifest warnings are invisible to it; use the shim or explicit mode (`rust-inquisitor doc` audits rustdoc too) for those.
-- Build-script output (`println!` from build.rs) is not a compiler diagnostic and is not blocked in any mode.
+- Cargo's own warnings are counted in explicit/shim audits (unused manifest keys, `cargo::warning=`
+  from build scripts, future-incompatibility notices) and can be baselined; the passive wrapper
+  cannot see them. Plain `println!` output from build.rs is not a warning and is never blocked.
 - In "only `rustc-wrapper`" mode (workspace slot taken by another wrapper), run
   `cargo clean` once per project when enabling: that key alone does not reset the cache.
 - In "only `rustc-workspace-wrapper`" mode (sccache in the rustc slot), `cargo clippy`
@@ -216,7 +246,8 @@ fixing code.
 
 ## Demo projects
 
-The repository ships tiny fixtures under `demo/` (`clean`, `warn`, `error`, `clippywarn`):
+The repository ships tiny fixtures under `demo/` (`clean`, `warn`, `error`, `clippywarn`,
+`cargowarn`, `allowwarn`, `pedanticwarn`):
 
 ```bash
 rust-inquisitor build --manifest-path demo/clean/Cargo.toml      # ✅ exit 0
@@ -224,6 +255,9 @@ rust-inquisitor build --manifest-path demo/warn/Cargo.toml       # ❌ exit 2
 rust-inquisitor build --manifest-path demo/error/Cargo.toml      # 💀 exit 101
 rust-inquisitor baseline --manifest-path demo/warn/Cargo.toml    # record the warning
 rust-inquisitor build --manifest-path demo/warn/Cargo.toml       # ✅ now passes (known)
+rust-inquisitor build --manifest-path demo/cargowarn/Cargo.toml  # ❌ exit 2: cargo's own warnings count
+rust-inquisitor --strict build --manifest-path demo/allowwarn/Cargo.toml     # ❌ exit 2: #[allow] cannot hide it
+rust-inquisitor --strict clippy --manifest-path demo/pedanticwarn/Cargo.toml # ❌ exit 2: pedantic is on
 ```
 
 ## Development

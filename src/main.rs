@@ -129,6 +129,7 @@ Usage:
   rust-inquisitor <cargo-command> [args...]
   rust-inquisitor cargo <cargo-command> [args...]
   rust-inquisitor --allow-warnings <cargo-command> [...]   # forgive warnings (shameful)
+  rust-inquisitor --strict <cargo-command> [...]          # strict audit (all targets, pedantic, forced lints)
 
 Passive modes (nothing to launch):
   1) Globally, via cargo config (recommended):
@@ -164,6 +165,7 @@ Exit codes:
 
 Environment variables:
   RUST_INQUISITOR_ALLOW_WARNINGS=1   do not block on warnings
+  RUST_INQUISITOR_STRICT=1           strict audit (all targets, pedantic, force-warn)
   RUST_INQUISITOR_NO_TOUCH=1         do not touch .rs mtimes (audit may miss a warm cache)
   RUST_INQUISITOR_LANG=en|ru         message language (default: system locale)
   RUST_INQUISITOR_NO_BASELINE=1        ignore .rust-inquisitor-baseline if present
@@ -183,6 +185,7 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor <cargo-команда> [аргументы...]
   rust-inquisitor cargo <cargo-команда> [аргументы...]
   rust-inquisitor --allow-warnings <cargo-команда> [...]   # прощение ворнингов (стыд)
+  rust-inquisitor --strict <cargo-команда> [...]          # строгий аудит (все цели, pedantic, force-warn)
 
 Пассивные режимы (ничего запускать не надо):
   1) Глобально, через конфиг cargo (рекомендуется):
@@ -218,6 +221,7 @@ rust-inquisitor:    error (блокирует!)   / fatal error
 
 Переменные окружения:
   RUST_INQUISITOR_ALLOW_WARNINGS=1   не блокировать на предупреждениях
+  RUST_INQUISITOR_STRICT=1           строгий аудит (все цели, pedantic, force-warn)
   RUST_INQUISITOR_NO_TOUCH=1         не трогать mtime у .rs (аудит может пропустить кэш)
   RUST_INQUISITOR_LANG=en|ru         язык сообщений (по умолчанию — язык системы)
   RUST_INQUISITOR_NO_BASELINE=1        игнорировать .rust-inquisitor-baseline
@@ -501,7 +505,28 @@ fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
         load_baseline(&baseline_path_for(&find_manifest_dir(&[])))
     };
 
-    let output = match Command::new(compiler).args(compiler_args).output() {
+    // Strict mode (env only here): inject the same --force-warn flags into
+    // real compilations. Probes (-vV/--print) have no --crate-name and are
+    // left alone; under clippy-driver the flags go after the rustc token.
+    let augmented_args: Vec<String> = if env_flag("RUST_INQUISITOR_STRICT")
+        && compiler_args.iter().any(|a| a == "--crate-name")
+    {
+        let clippy = base_name(compiler).is_some_and(|b| b.contains("clippy"));
+        let position = if clippy { 1 } else { 0 }.min(compiler_args.len());
+        let mut v: Vec<String> = compiler_args[..position].to_vec();
+        v.extend(strict_force_warn_flags(clippy));
+        v.extend(compiler_args[position..].iter().cloned());
+        v
+    } else {
+        Vec::new()
+    };
+    let effective_args: &[String] = if augmented_args.is_empty() {
+        compiler_args
+    } else {
+        &augmented_args
+    };
+
+    let output = match Command::new(compiler).args(effective_args).output() {
         Ok(o) => o,
         Err(e) => {
             if is_russian() {
@@ -586,7 +611,7 @@ const AUDIT_DROP_EXACT: &[&str] = &[
     "--open",
 ];
 
-fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
+fn build_audit_args(sub: &str, rest: &[String], strict: bool) -> (String, Vec<String>) {
     let mut out: Vec<String> = Vec::new();
     // `cargo nextest run …` audits as a plain `check`; skip its "run" token.
     let mut i = if sub == "nextest" && rest.first().map(String::as_str) == Some("run") {
@@ -654,6 +679,9 @@ fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
     }
     let audit_sub = match sub {
         "clippy" => {
+            if strict && !out.iter().any(|a| a == "--all-targets") {
+                out.push("--all-targets".to_string());
+            }
             out.push("--message-format=json".to_string());
             "clippy".to_string()
         }
@@ -667,6 +695,14 @@ fn build_audit_args(sub: &str, rest: &[String]) -> (String, Vec<String>) {
             "doc".to_string()
         }
         _ => {
+            // Strict mode audits every target (tests/examples/benches too),
+            // even when the real command is a plain build/run.
+            if strict
+                && matches!(sub, "build" | "check" | "run")
+                && !out.iter().any(|a| a == "--all-targets")
+            {
+                out.push("--all-targets".to_string());
+            }
             out.push("--message-format=json".to_string());
             "check".to_string()
         }
@@ -713,6 +749,91 @@ fn is_rustc_summary_diagnostic(line: &str) -> bool {
     diagnostic_code(line).is_empty()
         && json_string_field(line, "file_name").is_none()
         && (msg.ends_with("warning emitted") || msg.ends_with("warnings emitted"))
+}
+
+/// Lint groups/lints force-warned in strict mode. `--force-warn` cannot be
+/// lowered by `#[allow(...)]` in the code, so suppressed warnings resurface.
+const STRICT_RUSTC_LINTS: &[&str] = &[
+    "unused",
+    "nonstandard-style",
+    "rust-2024-compatibility",
+    "rust-2018-idioms",
+    "deprecated",
+];
+
+fn strict_force_warn_flags(clippy: bool) -> Vec<String> {
+    let mut flags = Vec::new();
+    for lint in STRICT_RUSTC_LINTS {
+        flags.push("--force-warn".to_string());
+        flags.push((*lint).to_string());
+    }
+    if clippy {
+        flags.push("--force-warn".to_string());
+        flags.push("clippy::pedantic".to_string());
+    }
+    flags
+}
+
+/// (env var name, value) carrying the strict `--force-warn` flags for the
+/// audit child: appended to the user's existing rustflags when present.
+fn strict_rustflags_env(clippy: bool) -> (String, String) {
+    let flags = strict_force_warn_flags(clippy);
+    if let Ok(existing) = env::var("CARGO_ENCODED_RUSTFLAGS") {
+        let mut joined = existing;
+        for flag in &flags {
+            joined.push('\u{1f}');
+            joined.push_str(flag);
+        }
+        ("CARGO_ENCODED_RUSTFLAGS".to_string(), joined)
+    } else if let Ok(existing) = env::var("RUSTFLAGS") {
+        let mut joined = existing;
+        if !joined.is_empty() && !joined.ends_with(' ') {
+            joined.push(' ');
+        }
+        joined.push_str(&flags.join(" "));
+        ("RUSTFLAGS".to_string(), joined)
+    } else {
+        ("RUSTFLAGS".to_string(), flags.join(" "))
+    }
+}
+
+/// Cargo stderr summaries duplicating JSON diagnostics ("`pkg` (lib)
+/// generated 2 warnings", rustc's "2 warnings emitted") are not counted.
+fn is_cargo_warning_summary(line: &str) -> bool {
+    let Some(rest) = line.trim_start().strip_prefix("warning:") else {
+        return false;
+    };
+    let rest = rest.trim();
+    if rest.starts_with('`')
+        && (rest.contains("` generated ") || rest.contains(") generated "))
+        && rest.contains(" warning")
+    {
+        return true;
+    }
+    rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && (rest.ends_with("warning emitted") || rest.ends_with("warnings emitted"))
+}
+
+/// Message of a cargo stderr warning: text after "warning:", with a leading
+/// build-script "<crate>@<version>:" prefix stripped (versions churn the
+/// baseline fingerprint otherwise).
+fn cargo_warning_message(line: &str) -> String {
+    let rest = line
+        .trim_start()
+        .strip_prefix("warning:")
+        .unwrap_or(line)
+        .trim();
+    if let Some(at) = rest.find('@') {
+        let name = &rest[..at];
+        let valid_name = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if valid_name && let Some(rel) = rest[at..].find(':') {
+            return rest[at + rel + 1..].trim().to_string();
+        }
+    }
+    rest.to_string()
 }
 
 fn load_baseline(path: &Path) -> Option<std::collections::HashSet<String>> {
@@ -819,21 +940,31 @@ fn run_audit(
     cargo_cmd: &Path,
     baseline: Option<&std::collections::HashSet<String>>,
     quiet: bool,
+    strict: bool,
 ) -> AuditResult {
-    let (audit_sub, audit_args) = build_audit_args(sub, rest);
+    let (audit_sub, audit_args) = build_audit_args(sub, rest, strict);
 
     if !env_flag("RUST_INQUISITOR_NO_TOUCH") {
         let dir = find_manifest_dir(rest);
         touch_local_sources(&dir);
     }
 
-    let mut child = match Command::new(cargo_cmd)
+    let mut audit_cmd = Command::new(cargo_cmd);
+    audit_cmd
         .arg(&audit_sub)
         .args(&audit_args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    if strict {
+        let (name, value) = strict_rustflags_env(audit_sub == "clippy");
+        audit_cmd.env(name, value);
+    }
+    // The audit does its own counting. If the passive wrapper is also
+    // installed, it must not fail this child (that would turn warnings
+    // into opaque 101s and make `baseline` unusable); it passes its
+    // diagnostics through and the audit judges them.
+    audit_cmd.env("RUST_INQUISITOR_ALLOW_WARNINGS", "1");
+    let mut child = match audit_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             if is_russian() {
@@ -864,6 +995,8 @@ fn run_audit(
     let mut known_warnings = 0usize;
     let mut errors = 0usize;
     let mut fingerprints: Vec<String> = Vec::new();
+    let mut seen_fingerprints: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Diagnostics are buffered: stderr ("Checking…") is printed first, like cargo.
     let mut diagnostics: Vec<String> = Vec::new();
 
@@ -887,27 +1020,20 @@ fn run_audit(
                 continue; // note/help already live inside the main diagnostic's rendered text
             }
             let mut known = false;
+            let mut fp = String::new();
             if is_warning {
-                let fp = diagnostic_fingerprint(
+                fp = diagnostic_fingerprint(
                     "warning",
                     &diagnostic_code(&line),
                     &json_string_field(&line, "file_name").unwrap_or_default(),
                     &json_string_field_last(&line, "message").unwrap_or_default(),
                 );
                 known = baseline.is_some_and(|set| set.contains(&fp));
-                if known {
-                    known_warnings += 1;
-                } else {
-                    warnings += 1;
-                }
-                fingerprints.push(fp);
-            } else {
-                errors += 1;
             }
             let effective_allow = allow_warnings || known;
-            match json_string_field(&line, "rendered") {
+            let text = match json_string_field(&line, "rendered") {
                 Some(rendered) if !rendered.is_empty() => {
-                    diagnostics.push(escalate_rendered(&rendered, effective_allow));
+                    escalate_rendered(&rendered, effective_allow)
                 }
                 _ => {
                     let msg = json_string_field_last(&line, "message").unwrap_or_default();
@@ -918,7 +1044,23 @@ fn run_audit(
                     } else {
                         "error"
                     };
-                    diagnostics.push(format!("{label}: {msg}\n"));
+                    format!("{label}: {msg}\n")
+                }
+            };
+            // --all-targets compiles some crates twice (bin + its test
+            // harness): an identical repeated diagnostic counts once.
+            if seen_texts.insert(text.clone()) {
+                diagnostics.push(text);
+                if is_warning {
+                    if known {
+                        known_warnings += 1;
+                    } else {
+                        warnings += 1;
+                    }
+                    seen_fingerprints.insert(fp.clone());
+                    fingerprints.push(fp);
+                } else {
+                    errors += 1;
                 }
             }
         }
@@ -926,11 +1068,31 @@ fn run_audit(
 
     let status = child.wait().expect("wait cargo audit");
     let stderr_text = stderr_handle.join().unwrap_or_default();
-    // Cargo's own stderr lines ("error: could not compile…") are escalated too.
-    if !quiet {
-        for line in stderr_text.lines() {
-            eprintln!("{}", escalate_line(line, allow_warnings));
+    // Cargo's own stderr lines are escalated too. Its warnings (unused
+    // manifest keys, `cargo::warning=` from build scripts, future-incompat
+    // notices) count exactly like compiler warnings — summary lines that
+    // merely repeat the JSON diagnostics are skipped, as are duplicates.
+    for line in stderr_text.lines() {
+        let trimmed = line.trim_start();
+        let mut effective_allow = allow_warnings;
+        if trimmed.starts_with("warning:") && !is_cargo_warning_summary(trimmed) {
+            let fp = diagnostic_fingerprint("warning", "", "", &cargo_warning_message(trimmed));
+            let known = baseline.is_some_and(|set| set.contains(&fp));
+            effective_allow = allow_warnings || known;
+            if seen_fingerprints.insert(fp.clone()) {
+                if known {
+                    known_warnings += 1;
+                } else {
+                    warnings += 1;
+                }
+                fingerprints.push(fp);
+            }
         }
+        if !quiet {
+            eprintln!("{}", escalate_line(line, effective_allow));
+        }
+    }
+    if !quiet {
         for d in &diagnostics {
             eprint!("{d}");
         }
@@ -1967,17 +2129,19 @@ fn doctor(_args: &[String]) -> i32 {
     };
     if is_russian() {
         println!(
-            "окружение: allow-warnings={}, no-touch={}, no-baseline={}",
+            "окружение: allow-warnings={}, no-touch={}, no-baseline={}, strict={}",
             yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
             yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
-            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE"))
+            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
+            yes_no(env_flag("RUST_INQUISITOR_STRICT"))
         );
     } else {
         println!(
-            "environment: allow-warnings={}, no-touch={}, no-baseline={}",
+            "environment: allow-warnings={}, no-touch={}, no-baseline={}, strict={}",
             yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
             yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
-            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE"))
+            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
+            yes_no(env_flag("RUST_INQUISITOR_STRICT"))
         );
     }
 
@@ -2019,7 +2183,7 @@ const COMP_BASH: &str = r##"_rust_inquisitor() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline --allow-warnings --help --version"
+    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline --allow-warnings --strict --help --version"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subs" -- "$cur") )
         return
@@ -2052,6 +2216,7 @@ _rust_inquisitor() {
     'completions:print shell completions'
     'baseline:record current warnings as known'
     '--allow-warnings:forgive warnings'
+    '--strict:strict audit (all targets, pedantic, force-warn)'
     '--help:show help'
     '--version:show version'
   )
@@ -2064,13 +2229,14 @@ const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcomman
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from install-passive uninstall-passive" -l mode -r -f -a "wrapper shim both"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
 complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
+complete -c rust-inquisitor -l strict -f -d "Strict audit (all targets, pedantic, force-warn)"
 complete -c rust-inquisitor -l manifest-path -rF -d "Path to Cargo.toml"
 complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary"
 "##;
 
 const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','--allow-warnings','--help','--version')
+    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','--allow-warnings','--strict','--help','--version')
     $subs -like "$wordToComplete*" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
@@ -2108,13 +2274,20 @@ fn completions(args: &[String]) -> i32 {
 }
 
 fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
-    let (sub, rest): (&str, Vec<String>) = if args.first().map(String::as_str) == Some("clippy") {
-        ("clippy", args[1..].to_vec())
+    let strict = env_flag("RUST_INQUISITOR_STRICT") || args.iter().any(|a| a == "--strict");
+    let own_args: Vec<String> = args
+        .iter()
+        .filter(|a| a.as_str() != "--strict")
+        .cloned()
+        .collect();
+    let (sub, rest): (&str, Vec<String>) = if own_args.first().map(String::as_str) == Some("clippy")
+    {
+        ("clippy", own_args[1..].to_vec())
     } else {
-        ("build", args.to_vec())
+        ("build", own_args)
     };
     let dir = find_manifest_dir(&rest);
-    let audit = run_audit(sub, &rest, true, cargo_cmd, None, true);
+    let audit = run_audit(sub, &rest, true, cargo_cmd, None, true, strict);
 
     if audit.errors > 0 {
         if is_russian() {
@@ -2195,6 +2368,7 @@ fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
 
 fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let mut allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
+    let mut strict = env_flag("RUST_INQUISITOR_STRICT");
     let mut i = 0;
 
     // Leading flags of the inquisitor itself
@@ -2202,6 +2376,10 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
         match argv[i].as_str() {
             "--allow-warnings" => {
                 allow_warnings = true;
+                i += 1;
+            }
+            "--strict" => {
+                strict = true;
                 i += 1;
             }
             // In shim mode --help/--version belong to cargo, not us: transparent passthrough.
@@ -2272,6 +2450,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
         cargo_cmd,
         baseline.as_ref(),
         false,
+        strict,
     );
 
     if audit.errors > 0 {
@@ -2684,14 +2863,15 @@ mod tests {
     #[test]
     fn audit_args_cover_nextest_and_doc() {
         let v = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        let (sub, args) = build_audit_args("nextest", &v(&["run", "--release", "--no-capture"]));
+        let (sub, args) =
+            build_audit_args("nextest", &v(&["run", "--release", "--no-capture"]), false);
         assert_eq!(sub, "check");
         assert!(args.contains(&"--all-targets".to_string()), "{args:?}");
         assert!(!args.contains(&"run".to_string()), "{args:?}");
         assert!(!args.contains(&"--no-capture".to_string()), "{args:?}");
         assert!(args.contains(&"--release".to_string()), "{args:?}");
 
-        let (sub, args) = build_audit_args("doc", &v(&["--no-deps", "--open"]));
+        let (sub, args) = build_audit_args("doc", &v(&["--no-deps", "--open"]), false);
         assert_eq!(sub, "doc");
         assert!(!args.contains(&"--open".to_string()), "{args:?}");
         assert!(args.contains(&"--no-deps".to_string()), "{args:?}");
@@ -2733,5 +2913,62 @@ mod tests {
         assert!(is_rustc_summary_diagnostic(summary));
         let real = r#"{"$message_type":"diagnostic","message":"unused variable: `x`","code":{"code":"unused_variables"},"level":"warning","spans":[{"file_name":"src/main.rs"}],"children":[],"rendered":"warning: unused\n"}"#;
         assert!(!is_rustc_summary_diagnostic(real));
+    }
+
+    #[test]
+    fn audit_args_strict_covers_all_targets() {
+        let v = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for sub in ["build", "check", "run", "clippy"] {
+            let (audit_sub, args) = build_audit_args(sub, &v(&[]), true);
+            assert!(
+                args.contains(&"--all-targets".to_string()),
+                "strict {sub}: {args:?}"
+            );
+            assert_eq!(audit_sub, if sub == "clippy" { "clippy" } else { "check" });
+            let (_, args) = build_audit_args(sub, &v(&[]), false);
+            assert!(
+                !args.contains(&"--all-targets".to_string()),
+                "non-strict {sub}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_stderr_warning_helpers() {
+        assert!(is_cargo_warning_summary(
+            "warning: `demo` (bin \"demo\") generated 1 warning (run `cargo fix`)"
+        ));
+        assert!(is_cargo_warning_summary("warning: 2 warnings emitted"));
+        assert!(!is_cargo_warning_summary(
+            "warning: unused manifest key: package.foo"
+        ));
+        assert_eq!(
+            cargo_warning_message("warning: cargowarn@0.1.0: careful now"),
+            "careful now"
+        );
+        assert_eq!(
+            cargo_warning_message("warning: unused manifest key: package.boguskey"),
+            "unused manifest key: package.boguskey"
+        );
+        assert_eq!(
+            cargo_warning_message("  warning: 1 warning emitted"),
+            "1 warning emitted"
+        );
+    }
+
+    #[test]
+    fn strict_flags_include_groups_and_pedantic() {
+        let has_pair = |flags: &[String], lint: &str| {
+            flags
+                .iter()
+                .zip(flags.iter().skip(1))
+                .any(|(a, b)| a == "--force-warn" && b == lint)
+        };
+        let plain = strict_force_warn_flags(false);
+        assert!(has_pair(&plain, "unused"));
+        assert!(has_pair(&plain, "deprecated"));
+        assert!(!plain.iter().any(|f| f.contains("clippy")));
+        let clippy = strict_force_warn_flags(true);
+        assert!(has_pair(&clippy, "clippy::pedantic"));
     }
 }
