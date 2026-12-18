@@ -9,7 +9,6 @@ description = "Aggressive Cargo wrapper: warnings are errors, errors are fatal e
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/claude-agent-foxvuk/rust-inquisitor"
-homepage = "https://github.com/claude-agent-foxvuk/rust-inquisitor"
 keywords = ["cargo", "wrapper", "warnings", "ci", "lint"]
 categories = ["command-line-utilities"]
 # Установщики пассивного режима остаются в репозитории, но в .crate с crates.io не едут.
