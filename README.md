@@ -173,6 +173,10 @@ Warnings then stay warnings and do not block the build. Errors are still fatal.
 Other variable: `RUST_INQUISITOR_NO_TOUCH=1` — do not touch `.rs` mtimes
 (a repeat audit against a warm cache may then miss already-seen warnings).
 
+And yes, there is a crab 🦀: on about 1% of successful audits it "eats"
+your code (it does not — nothing is touched, it is a joke). Kill it with
+`RUST_INQUISITOR_NO_CRAB=1`; summon it on demand with `RUST_INQUISITOR_CRAB=1`.
+
 ## Strict mode
 
 ```bash
@@ -201,6 +205,15 @@ from build scripts, future-incompatibility notices — always count like
 compiler warnings in explicit/shim audits (no strict mode needed) and
 can be recorded in the baseline. The passive wrapper cannot see them.
 
+### GitHub Actions annotations
+
+With `GITHUB_ACTIONS=true` (auto-detected), `--github`, or
+`RUST_INQUISITOR_GITHUB=1`, every audit diagnostic additionally prints a
+workflow command (`::error file=src/main.rs,line=3,col=9::message`), so
+warnings escalated to errors show up as annotations on the PR. Cargo's
+own warnings (manifest keys, `cargo::warning=`) are annotated too, just
+without a file position.
+
 ## Doctor, completions and baseline
 
 `rust-inquisitor doctor` prints how the passive setup looks from the binary's
@@ -226,7 +239,8 @@ baseline. Errors are never baselined. In passive wrapper mode the same file
 is honored. `RUST_INQUISITOR_NO_BASELINE=1` disables the ratchet,
 `RUST_INQUISITOR_BASELINE=/path` points at a custom file. Regenerate with
 `rust-inquisitor baseline` (or `rust-inquisitor baseline clippy`) after
-fixing code.
+fixing code. `rust-inquisitor baseline --prune` removes fingerprints of
+warnings you have already fixed, keeping the baseline lean.
 
 ## Limitations
 

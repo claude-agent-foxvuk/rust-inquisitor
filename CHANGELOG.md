@@ -4,6 +4,20 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-18
+
+### Added
+
+- GitHub Actions annotations: with `GITHUB_ACTIONS=true` (auto-detected), `--github`, or `RUST_INQUISITOR_GITHUB=1`, audit diagnostics are also emitted as `::error`/`::warning` workflow commands with file/line/col, so blocked warnings annotate the PR.
+- `rust-inquisitor baseline --prune` removes fingerprints of already-fixed warnings.
+- `doctor` prints a ready rust-analyzer snippet (`check.command`/`check.args`) and the GitHub-annotations state.
+- Easter egg: a crab with a 1% chance to "eat" your (already clean) code — purely cosmetic 🦀. Disable with `RUST_INQUISITOR_NO_CRAB=1`, summon with `RUST_INQUISITOR_CRAB=1`.
+
+### Changed
+
+- Workspace audit hole fixed: the audit now touches every `.rs` file under the manifest directory (except `target/`/`.git`) instead of only the root package's `src/` — audits run from a virtual workspace root no longer miss member warnings hiding behind a warm cargo cache.
+- CI now also runs on Windows and macOS runners.
+
 ## [0.1.4] - 2026-12-18
 
 ### Added

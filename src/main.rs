@@ -130,6 +130,7 @@ Usage:
   rust-inquisitor cargo <cargo-command> [args...]
   rust-inquisitor --allow-warnings <cargo-command> [...]   # forgive warnings (shameful)
   rust-inquisitor --strict <cargo-command> [...]          # strict audit (all targets, pedantic, forced lints)
+  rust-inquisitor --github <cargo-command> [...]          # GitHub Actions annotations (::error/::warning)
 
 Passive modes (nothing to launch):
   1) Globally, via cargo config (recommended):
@@ -166,6 +167,8 @@ Exit codes:
 Environment variables:
   RUST_INQUISITOR_ALLOW_WARNINGS=1   do not block on warnings
   RUST_INQUISITOR_STRICT=1           strict audit (all targets, pedantic, force-warn)
+  RUST_INQUISITOR_GITHUB=1           GitHub Actions annotations (auto-detects GITHUB_ACTIONS=true)
+  RUST_INQUISITOR_NO_CRAB=1          disable the crab 🦀
   RUST_INQUISITOR_NO_TOUCH=1         do not touch .rs mtimes (audit may miss a warm cache)
   RUST_INQUISITOR_LANG=en|ru         message language (default: system locale)
   RUST_INQUISITOR_NO_BASELINE=1        ignore .rust-inquisitor-baseline if present
@@ -186,6 +189,7 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor cargo <cargo-команда> [аргументы...]
   rust-inquisitor --allow-warnings <cargo-команда> [...]   # прощение ворнингов (стыд)
   rust-inquisitor --strict <cargo-команда> [...]          # строгий аудит (все цели, pedantic, force-warn)
+  rust-inquisitor --github <cargo-команда> [...]          # аннотации GitHub Actions (::error/::warning)
 
 Пассивные режимы (ничего запускать не надо):
   1) Глобально, через конфиг cargo (рекомендуется):
@@ -222,6 +226,8 @@ rust-inquisitor:    error (блокирует!)   / fatal error
 Переменные окружения:
   RUST_INQUISITOR_ALLOW_WARNINGS=1   не блокировать на предупреждениях
   RUST_INQUISITOR_STRICT=1           строгий аудит (все цели, pedantic, force-warn)
+  RUST_INQUISITOR_GITHUB=1           аннотации GitHub Actions (авто-детект GITHUB_ACTIONS=true)
+  RUST_INQUISITOR_NO_CRAB=1          отключить краба 🦀
   RUST_INQUISITOR_NO_TOUCH=1         не трогать mtime у .rs (аудит может пропустить кэш)
   RUST_INQUISITOR_LANG=en|ru         язык сообщений (по умолчанию — язык системы)
   RUST_INQUISITOR_NO_BASELINE=1        игнорировать .rust-inquisitor-baseline
@@ -836,6 +842,78 @@ fn cargo_warning_message(line: &str) -> String {
     rest.to_string()
 }
 
+fn json_u32_field(line: &str, field: &str) -> Option<u32> {
+    let pat = format!("\"{field}\":");
+    let idx = line.find(&pat)?;
+    let after = &line[idx + pat.len()..];
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn annotation_escape_data(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+fn annotation_escape_prop(s: &str) -> String {
+    annotation_escape_data(s)
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+}
+
+/// One GitHub Actions workflow command annotating a diagnostic.
+fn github_annotation(
+    severity: &str,
+    file: &str,
+    line: Option<u32>,
+    col: Option<u32>,
+    message: &str,
+) -> String {
+    let mut props = String::new();
+    if !file.is_empty() {
+        props.push_str(&format!(" file={}", annotation_escape_prop(file)));
+        if let Some(line) = line {
+            props.push_str(&format!(",line={line}"));
+        }
+        if let Some(col) = col {
+            props.push_str(&format!(",col={col}"));
+        }
+    }
+    format!("::{severity}{props}::{}\n", annotation_escape_data(message))
+}
+
+fn github_annotations_enabled() -> bool {
+    env_flag("RUST_INQUISITOR_GITHUB") || env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true")
+}
+
+/// 1% easter egg: a crab "eats" the (already clean) build. Purely cosmetic —
+/// the crab never touches files. Disable: RUST_INQUISITOR_NO_CRAB=1,
+/// summon on demand: RUST_INQUISITOR_CRAB=1.
+fn crab_roll(seed: u64) -> bool {
+    seed.is_multiple_of(100)
+}
+
+fn maybe_crab() {
+    if env_flag("RUST_INQUISITOR_NO_CRAB") {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seed = now ^ (u64::from(std::process::id()) << 32) ^ (now >> 17);
+    if env_flag("RUST_INQUISITOR_CRAB") || crab_roll(seed) {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 🦀 nom nom... a crab ate your code! (kidding, all intact — disable: RUST_INQUISITOR_NO_CRAB=1)",
+                "[rust-inquisitor] 🦀 ном-ном... краб съел твой код! (шутка, всё цело — отключить: RUST_INQUISITOR_NO_CRAB=1)"
+            )
+        );
+    }
+}
+
 fn load_baseline(path: &Path) -> Option<std::collections::HashSet<String>> {
     let text = std::fs::read_to_string(path).ok()?;
     Some(
@@ -856,6 +934,13 @@ fn baseline_path_for(manifest_dir: &Path) -> PathBuf {
 
 // ---------- audit ----------
 
+struct AuditOptions {
+    allow_warnings: bool,
+    quiet: bool,
+    strict: bool,
+    github: bool,
+}
+
 struct AuditResult {
     /// Warnings not present in the baseline (these block).
     warnings: usize,
@@ -867,8 +952,11 @@ struct AuditResult {
     fingerprints: Vec<String>,
 }
 
-/// Touch (mtime only, no content change) every .rs under src/ — otherwise cargo
-/// may return a cached Fresh result and hide warnings on a repeat audit.
+/// Touch (mtime only, no content change) every .rs under the manifest dir
+/// (target/ and .git skipped) — otherwise cargo may return a cached Fresh
+/// result and hide warnings on a repeat audit. The whole tree matters for
+/// workspaces: a virtual root has no src/ of its own, and member sources
+/// outside the root package's src/ must be touched too.
 fn touch_local_sources(manifest_dir: &Path) {
     fn walk(dir: &Path) {
         let entries = match std::fs::read_dir(dir) {
@@ -890,7 +978,7 @@ fn touch_local_sources(manifest_dir: &Path) {
             }
         }
     }
-    walk(&manifest_dir.join("src"));
+    walk(manifest_dir);
 }
 
 /// Set the file's mtime to now without touching its content (File::set_times, std).
@@ -936,13 +1024,11 @@ fn find_manifest_dir(args: &[String]) -> PathBuf {
 fn run_audit(
     sub: &str,
     rest: &[String],
-    allow_warnings: bool,
+    opts: &AuditOptions,
     cargo_cmd: &Path,
     baseline: Option<&std::collections::HashSet<String>>,
-    quiet: bool,
-    strict: bool,
 ) -> AuditResult {
-    let (audit_sub, audit_args) = build_audit_args(sub, rest, strict);
+    let (audit_sub, audit_args) = build_audit_args(sub, rest, opts.strict);
 
     if !env_flag("RUST_INQUISITOR_NO_TOUCH") {
         let dir = find_manifest_dir(rest);
@@ -955,7 +1041,7 @@ fn run_audit(
         .args(&audit_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if strict {
+    if opts.strict {
         let (name, value) = strict_rustflags_env(audit_sub == "clippy");
         audit_cmd.env(name, value);
     }
@@ -999,6 +1085,7 @@ fn run_audit(
     let mut seen_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Diagnostics are buffered: stderr ("Checking…") is printed first, like cargo.
     let mut diagnostics: Vec<String> = Vec::new();
+    let mut annotations: Vec<String> = Vec::new();
 
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
@@ -1030,13 +1117,13 @@ fn run_audit(
                 );
                 known = baseline.is_some_and(|set| set.contains(&fp));
             }
-            let effective_allow = allow_warnings || known;
+            let effective_allow = opts.allow_warnings || known;
+            let msg = json_string_field_last(&line, "message").unwrap_or_default();
             let text = match json_string_field(&line, "rendered") {
                 Some(rendered) if !rendered.is_empty() => {
                     escalate_rendered(&rendered, effective_allow)
                 }
                 _ => {
-                    let msg = json_string_field_last(&line, "message").unwrap_or_default();
                     let label = if is_error {
                         "fatal error"
                     } else if effective_allow {
@@ -1051,6 +1138,20 @@ fn run_audit(
             // harness): an identical repeated diagnostic counts once.
             if seen_texts.insert(text.clone()) {
                 diagnostics.push(text);
+                if opts.github {
+                    let severity = if is_error || !effective_allow {
+                        "error"
+                    } else {
+                        "warning"
+                    };
+                    annotations.push(github_annotation(
+                        severity,
+                        &json_string_field(&line, "file_name").unwrap_or_default(),
+                        json_u32_field(&line, "line_start"),
+                        json_u32_field(&line, "column_start"),
+                        msg.lines().next().unwrap_or(""),
+                    ));
+                }
                 if is_warning {
                     if known {
                         known_warnings += 1;
@@ -1074,11 +1175,12 @@ fn run_audit(
     // merely repeat the JSON diagnostics are skipped, as are duplicates.
     for line in stderr_text.lines() {
         let trimmed = line.trim_start();
-        let mut effective_allow = allow_warnings;
+        let mut effective_allow = opts.allow_warnings;
         if trimmed.starts_with("warning:") && !is_cargo_warning_summary(trimmed) {
-            let fp = diagnostic_fingerprint("warning", "", "", &cargo_warning_message(trimmed));
+            let cmsg = cargo_warning_message(trimmed);
+            let fp = diagnostic_fingerprint("warning", "", "", &cmsg);
             let known = baseline.is_some_and(|set| set.contains(&fp));
-            effective_allow = allow_warnings || known;
+            effective_allow = opts.allow_warnings || known;
             if seen_fingerprints.insert(fp.clone()) {
                 if known {
                     known_warnings += 1;
@@ -1086,15 +1188,24 @@ fn run_audit(
                     warnings += 1;
                 }
                 fingerprints.push(fp);
+                if opts.github {
+                    let severity = if effective_allow { "warning" } else { "error" };
+                    annotations.push(github_annotation(severity, "", None, None, &cmsg));
+                }
             }
         }
-        if !quiet {
+        if !opts.quiet {
             eprintln!("{}", escalate_line(line, effective_allow));
         }
     }
-    if !quiet {
+    if !opts.quiet {
         for d in &diagnostics {
             eprint!("{d}");
+        }
+        if opts.github {
+            for a in &annotations {
+                eprint!("{a}");
+            }
         }
     }
 
@@ -2129,21 +2240,27 @@ fn doctor(_args: &[String]) -> i32 {
     };
     if is_russian() {
         println!(
-            "окружение: allow-warnings={}, no-touch={}, no-baseline={}, strict={}",
+            "окружение: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}",
             yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
             yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
             yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
-            yes_no(env_flag("RUST_INQUISITOR_STRICT"))
+            yes_no(env_flag("RUST_INQUISITOR_STRICT")),
+            yes_no(github_annotations_enabled())
         );
     } else {
         println!(
-            "environment: allow-warnings={}, no-touch={}, no-baseline={}, strict={}",
+            "environment: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}",
             yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
             yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
             yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
-            yes_no(env_flag("RUST_INQUISITOR_STRICT"))
+            yes_no(env_flag("RUST_INQUISITOR_STRICT")),
+            yes_no(github_annotations_enabled())
         );
     }
+
+    println!(
+        "rust-analyzer (settings.json): \"rust-analyzer.check.command\": \"rust-inquisitor\", \"rust-analyzer.check.args\": [\"check\"]"
+    );
 
     match ours_count {
         2 => {
@@ -2183,7 +2300,7 @@ const COMP_BASH: &str = r##"_rust_inquisitor() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline --allow-warnings --strict --help --version"
+    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline --allow-warnings --strict --github --help --version"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subs" -- "$cur") )
         return
@@ -2217,6 +2334,7 @@ _rust_inquisitor() {
     'baseline:record current warnings as known'
     '--allow-warnings:forgive warnings'
     '--strict:strict audit (all targets, pedantic, force-warn)'
+    '--github:GitHub Actions annotations'
     '--help:show help'
     '--version:show version'
   )
@@ -2230,13 +2348,14 @@ complete -c rust-inquisitor -n "__fish_seen_subcommand_from install-passive unin
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
 complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
 complete -c rust-inquisitor -l strict -f -d "Strict audit (all targets, pedantic, force-warn)"
+complete -c rust-inquisitor -l github -f -d "GitHub Actions annotations"
 complete -c rust-inquisitor -l manifest-path -rF -d "Path to Cargo.toml"
 complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary"
 "##;
 
 const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','--allow-warnings','--strict','--help','--version')
+    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','--allow-warnings','--strict','--github','--help','--version')
     $subs -like "$wordToComplete*" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
@@ -2275,9 +2394,10 @@ fn completions(args: &[String]) -> i32 {
 
 fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
     let strict = env_flag("RUST_INQUISITOR_STRICT") || args.iter().any(|a| a == "--strict");
+    let prune = args.iter().any(|a| a == "--prune");
     let own_args: Vec<String> = args
         .iter()
-        .filter(|a| a.as_str() != "--strict")
+        .filter(|a| !matches!(a.as_str(), "--strict" | "--prune"))
         .cloned()
         .collect();
     let (sub, rest): (&str, Vec<String>) = if own_args.first().map(String::as_str) == Some("clippy")
@@ -2287,7 +2407,18 @@ fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
         ("build", own_args)
     };
     let dir = find_manifest_dir(&rest);
-    let audit = run_audit(sub, &rest, true, cargo_cmd, None, true, strict);
+    let audit = run_audit(
+        sub,
+        &rest,
+        &AuditOptions {
+            allow_warnings: true,
+            quiet: true,
+            strict,
+            github: false,
+        },
+        cargo_cmd,
+        None,
+    );
 
     if audit.errors > 0 {
         if is_russian() {
@@ -2322,6 +2453,30 @@ fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
     fps.sort();
     fps.dedup();
     let path = baseline_path_for(&dir);
+    let mut pruned_count = 0usize;
+    if prune {
+        match load_baseline(&path) {
+            Some(existing) => {
+                let before = existing.len();
+                fps.retain(|fp| existing.contains(fp));
+                pruned_count = before.saturating_sub(fps.len());
+            }
+            None => {
+                if is_russian() {
+                    eprintln!(
+                        "[rust-inquisitor] 💀 FATAL: baseline не найден ({}) — prune нечего.",
+                        path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "[rust-inquisitor] 💀 FATAL: no baseline found ({}) — nothing to prune.",
+                        path.display()
+                    );
+                }
+                return EXIT_BLOCKED_WARNINGS;
+            }
+        }
+    }
     let mut text = String::from(
         "# rust-inquisitor baseline v1: warning fingerprints (level|code|file|message).\n\
          # Regenerate with: rust-inquisitor baseline\n",
@@ -2344,6 +2499,21 @@ fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
                     fps.len(),
                     path.display()
                 );
+            }
+            if prune {
+                if is_russian() {
+                    eprintln!(
+                        "[rust-inquisitor] ✂️ prune: убрано устаревших отпечатков: {}, осталось: {}",
+                        pruned_count,
+                        fps.len()
+                    );
+                } else {
+                    eprintln!(
+                        "[rust-inquisitor] ✂️ prune: removed {} obsolete fingerprint(s), kept {}",
+                        pruned_count,
+                        fps.len()
+                    );
+                }
             }
             0
         }
@@ -2369,6 +2539,7 @@ fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
 fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let mut allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
     let mut strict = env_flag("RUST_INQUISITOR_STRICT");
+    let mut github = github_annotations_enabled();
     let mut i = 0;
 
     // Leading flags of the inquisitor itself
@@ -2380,6 +2551,10 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             }
             "--strict" => {
                 strict = true;
+                i += 1;
+            }
+            "--github" => {
+                github = true;
                 i += 1;
             }
             // In shim mode --help/--version belong to cargo, not us: transparent passthrough.
@@ -2446,11 +2621,14 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let audit = run_audit(
         &sub,
         &rest,
-        allow_warnings,
+        &AuditOptions {
+            allow_warnings,
+            quiet: false,
+            strict,
+            github,
+        },
         cargo_cmd,
         baseline.as_ref(),
-        false,
-        strict,
     );
 
     if audit.errors > 0 {
@@ -2552,6 +2730,8 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             )
         );
     }
+
+    maybe_crab();
 
     // === Clean: run the original command for real ===
     exec_cargo(&argv[i..], cargo_cmd)
@@ -2970,5 +3150,35 @@ mod tests {
         assert!(!plain.iter().any(|f| f.contains("clippy")));
         let clippy = strict_force_warn_flags(true);
         assert!(has_pair(&clippy, "clippy::pedantic"));
+    }
+
+    #[test]
+    fn annotation_escaping_and_fields() {
+        assert_eq!(
+            annotation_escape_data("100% sure\nnext"),
+            "100%25 sure%0Anext"
+        );
+        assert_eq!(annotation_escape_prop("a:b,c"), "a%3Ab%2Cc");
+        let line = r#"{"file_name":"src/main.rs","line_start":3,"column_start":9}"#;
+        assert_eq!(json_u32_field(line, "line_start"), Some(3));
+        assert_eq!(json_u32_field(line, "column_start"), Some(9));
+        assert_eq!(json_u32_field(line, "end_line"), None);
+        let ann = github_annotation("error", "src/main.rs", Some(3), Some(9), "unused variable");
+        assert_eq!(
+            ann,
+            "::error file=src/main.rs,line=3,col=9::unused variable\n"
+        );
+        let bare = github_annotation("warning", "", None, None, "manifest key");
+        assert_eq!(bare, "::warning::manifest key\n");
+    }
+
+    #[test]
+    fn crab_roll_is_one_percent() {
+        assert!(crab_roll(0));
+        assert!(crab_roll(100));
+        assert!(crab_roll(123_450_700));
+        assert!(!crab_roll(1));
+        assert!(!crab_roll(99));
+        assert!(!crab_roll(101));
     }
 }
