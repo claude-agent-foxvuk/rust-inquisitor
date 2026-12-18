@@ -33,7 +33,13 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 ## Passive setup (cargo wrapper config)
 
-From a clone of the [GitHub repository](https://github.com/claude-agent-foxvuk/rust-inquisitor):
+After `cargo install rust-inquisitor`, the binary can set itself up — no clone needed:
+
+```bash
+rust-inquisitor install-passive
+```
+
+Equivalently, from a clone of the [GitHub repository](https://github.com/claude-agent-foxvuk/rust-inquisitor):
 
 ```bash
 # builds the binary with the pinned toolchain and writes the config:
@@ -57,7 +63,7 @@ The installer:
 - Never clobbers other wrappers: if `rustc-wrapper` is already taken (e.g. by
   sccache), it installs only the free key and warns about that mode's limitations.
 - After that, nothing needs to be launched: every `cargo build/test/run/clippy`
-  from anywhere goes through the inquisitor. Undo with `./uninstall-passive.sh`.
+  from anywhere goes through the inquisitor. Undo with `rust-inquisitor uninstall-passive` (or `./uninstall-passive.sh` from a clone).
 
 The same manually — just add the two keys above to config.toml, or only for one
 project in its `.cargo/config.toml` (see `passive-project.example.toml` in the
@@ -67,6 +73,8 @@ from inside the project).
 ## Passive setup (PATH shim)
 
 ```bash
+rust-inquisitor install-passive --mode shim
+# equivalently, from a repository clone:
 ./install-passive.sh --mode shim
 ```
 

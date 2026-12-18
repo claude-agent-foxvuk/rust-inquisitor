@@ -1,19 +1,59 @@
 #!/usr/bin/env bash
-# uninstall-passive.sh — снимает пассивный rust-inquisitor (см. install-passive.sh).
-# Убирает прописанные им строки из $CARGO_HOME/config.toml (с бэкапом),
-# удаляет cargo-шим и его блок из rc-файлов. Чужие настройки не трогает.
+# uninstall-passive.sh — removes the passive rust-inquisitor (see install-passive.sh).
+# Removes the lines it wrote from $CARGO_HOME/config.toml (with a backup),
+# deletes the cargo shim and its rc blocks. Foreign settings are untouched.
 #
-#   --binary PATH   снимать строки только с этим путём к бинарю
-#                   (по умолчанию: с любым путём, заканчивающимся на rust-inquisitor)
+#   --binary PATH   remove only lines with this exact binary path
+#                   (default: any wrapper value mentioning rust-inquisitor)
+#
+# The binary can also undo itself: `rust-inquisitor uninstall-passive`.
 
 set -euo pipefail
+
+# --- language: system locale (en by default, ru on Russian systems) ---
+inq_is_ru() {
+  local v="${RUST_INQUISITOR_LANG:-}"
+  if [ -z "$v" ]; then
+    local list="${LANGUAGE:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}"
+    local tag
+    local IFS=:
+    for tag in $list; do
+      case "$tag" in
+        ru*|RU*) return 0 ;;
+        en*|EN*) return 1 ;;
+      esac
+    done
+    return 1
+  fi
+  case "$v" in
+    ru*|RU*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+msg() {
+  if inq_is_ru; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
+}
 
 binary=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --binary) binary="${2:?--binary requires a value}"; shift 2 ;;
     --binary=*) binary="${1#--binary=}"; shift ;;
-    -h|--help) sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)
+      if inq_is_ru; then
+        cat <<'EOF'
+uninstall-passive.sh — снимает пассивный rust-inquisitor.
+  --binary PATH   снимать строки только с этим путём к бинарю
+Откат есть и в самом бинаре: rust-inquisitor uninstall-passive
+EOF
+      else
+        cat <<'EOF'
+uninstall-passive.sh — removes the passive rust-inquisitor.
+  --binary PATH   remove only lines with this exact binary path
+The binary can also undo itself: rust-inquisitor uninstall-passive
+EOF
+      fi
+      exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -35,22 +75,22 @@ if [ -f "$cfg" ]; then
       | grep -vE '^[[:space:]]*(build\.)?rustc(-workspace)?-wrapper[[:space:]]*=.*rust-inquisitor' > "$tmp" || true
   fi
   if cmp -s "$cfg" "$tmp"; then
-    echo "[rust-inquisitor] в $cfg наших строк не нашлось — без изменений."
+    msg "[rust-inquisitor] no inquisitor lines found in $cfg — unchanged." "[rust-inquisitor] в $cfg наших строк не нашлось — без изменений."
   else
     mv "$tmp" "$cfg"
-    echo "[rust-inquisitor] строки в $cfg убраны (бэкап: $cfg.rust-inquisitor.bak.*)."
-    echo "warning: в проектах артефакты пересоберутся при следующем изменении враппера; при желании — cargo clean." >&2
+    msg "[rust-inquisitor] lines removed from $cfg (backup: $cfg.rust-inquisitor.bak.*)." "[rust-inquisitor] строки в $cfg убраны (бэкап: $cfg.rust-inquisitor.bak.*)."
+    msg "warning: project artifacts will rebuild on the next wrapper change; run \`cargo clean\` if you want it now." "warning: в проектах артефакты пересоберутся при следующем изменении враппера; при желании — cargo clean." >&2
   fi
   rm -f "$tmp"
 else
-  echo "[rust-inquisitor] $cfg нет — пропускаю."
+  msg "[rust-inquisitor] $cfg does not exist — skipping." "[rust-inquisitor] $cfg нет — пропускаю."
 fi
 
-# --- cargo-шим ---------------------------------------------------------------
+# --- cargo shim ---------------------------------------------------------------
 shim_dir="${RUST_INQUISITOR_SHIM_DIR:-$HOME/.local/bin/rust-inquisitor-shim}"
 if [ -L "$shim_dir/cargo" ]; then
   rm -rf "$shim_dir"
-  echo "[rust-inquisitor] шим удалён: $shim_dir"
+  msg "[rust-inquisitor] shim removed: $shim_dir" "[rust-inquisitor] шим удалён: $shim_dir"
 fi
 for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
   [ -f "$rc" ] || continue
@@ -61,8 +101,8 @@ for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
       $0 == e { skip = 0; next }
       !skip { print }
     ' "$rc" > "$tmp" && mv "$tmp" "$rc"
-    echo "[rust-inquisitor] блок шима убран из $rc"
+    msg "[rust-inquisitor] shim block removed from $rc" "[rust-inquisitor] блок шима убран из $rc"
   fi
 done
 
-echo "[rust-inquisitor] ✅ пассивный режим снят. Перезапусти шелл (для режима shim)."
+msg "[rust-inquisitor] ✅ passive mode removed. Restart your shell (shim mode)." "[rust-inquisitor] ✅ пассивный режим снят. Перезапусти шелл (для режима shim)."

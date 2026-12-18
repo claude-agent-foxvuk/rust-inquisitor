@@ -1,35 +1,63 @@
 #!/usr/bin/env bash
-# install-passive.sh — включает rust-inquisitor пассивно, без запуска руками.
+# install-passive.sh — enables rust-inquisitor passively, nothing to launch by hand.
 #
-# Режимы:
-#   --mode wrapper (по умолчанию)  Прописывает в $CARGO_HOME/config.toml:
-#                                    [build]
-#                                    rustc-wrapper = "<bin>"
-#                                    rustc-workspace-wrapper = "<bin>"
-#                                  После этого КАЖДЫЙ cargo-вызов (build/test/run/clippy,
-#                                  из терминала, IDE, скриптов) идёт через инквизитор.
-#                                  workspace-ключ при включении сам сбрасывает кэш
-#                                  воркспейса, rustc-ключ дополнительно накрывает
-#                                  clippy-driver. Чужие врапперы (sccache и т.п.)
-#                                  не затираются: если слот занят — ставим только
-#                                  свободный ключ и предупреждаем.
-#   --mode shim                    Кладёт симлинк `cargo` -> rust-inquisitor в
-#                                  ~/.local/bin/rust-inquisitor-shim и дописывает
-#                                  PATH в ~/.bashrc / ~/.zshrc. Каждый `cargo …`
-#                                  проходит полный аудит (exit 2 на варнингах, как
-#                                  в явном режиме). Нужен перезапуск шелла.
-#   --mode both                    Оба сразу (избыточно, но можно).
+# NOTE: the binary can do all of this itself (`rust-inquisitor install-passive`);
+# this script is kept for repository clones and parity with it.
 #
-# Прочее:
-#   --binary PATH   Явный путь к бинарю. По умолчанию: rust-inquisitor из PATH,
+# Modes:
+#   --mode wrapper (default)  Writes into $CARGO_HOME/config.toml:
+#                               [build]
+#                               rustc-wrapper = "<bin>"
+#                               rustc-workspace-wrapper = "<bin>"
+#                             Afterwards EVERY cargo call (build/test/run/clippy,
+#                             from terminal, IDE, scripts) goes through the inquisitor.
+#                             The workspace key resets the workspace cache when
+#                             enabled; the rustc key additionally covers
+#                             clippy-driver. Foreign wrappers (sccache etc.)
+#                             are never clobbered: if a slot is taken, only the
+#                             free key is installed, with a warning.
+#   --mode shim               Symlink `cargo` -> rust-inquisitor in
+#                             ~/.local/bin/rust-inquisitor-shim plus a PATH block in
+#                             ~/.bashrc / ~/.zshrc. Every `cargo …` call gets the
+#                             full audit (exit 2 on warnings, like explicit mode).
+#                             Requires a shell restart.
+#   --mode both               Both at once (redundant, but possible).
+#
+# Options:
+#   --binary PATH   Explicit binary path. Default: rust-inquisitor from PATH,
 #                   ../bin/rust-inquisitor, target/release/…
-#   --build         Сначала собрать/переустановить бинарь из этого репозитория
-#                   (`cargo install --path . --force`, с пином тулчейна 1.100.1).
+#   --build         Build/reinstall the binary from this repository first
+#                   (`cargo install --path . --force`, toolchain pinned by
+#                   rust-toolchain.toml).
 #
-# Перед правкой конфига делается бэкап *.rust-inquisitor.bak.<дата-время>.
-# Откат: ./uninstall-passive.sh
+# The config is backed up to *.rust-inquisitor.bak.<timestamp>.<pid> before editing.
+# Undo: ./uninstall-passive.sh (or `rust-inquisitor uninstall-passive`)
 
 set -euo pipefail
+
+# --- language: system locale (en by default, ru on Russian systems) ---
+inq_is_ru() {
+  local v="${RUST_INQUISITOR_LANG:-}"
+  if [ -z "$v" ]; then
+    local list="${LANGUAGE:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}"
+    local tag
+    local IFS=:
+    for tag in $list; do
+      case "$tag" in
+        ru*|RU*) return 0 ;;
+        en*|EN*) return 1 ;;
+      esac
+    done
+    return 1
+  fi
+  case "$v" in
+    ru*|RU*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+msg() {
+  if inq_is_ru; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
+}
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MARKER='# >>> rust-inquisitor passive (managed by install-passive.sh)'
@@ -47,7 +75,29 @@ while [ $# -gt 0 ]; do
     --binary=*) binary="${1#--binary=}"; shift ;;
     --build) build=1; shift ;;
     -h|--help)
-      sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      if inq_is_ru; then
+        cat <<'EOF'
+install-passive.sh — включает rust-inquisitor пассивно, без запуска руками.
+  --mode wrapper   (по умолчанию) ключи врапперов в $CARGO_HOME/config.toml
+  --mode shim      симлинк cargo + PATH в ~/.bashrc / ~/.zshrc
+  --mode both      оба режима сразу (избыточно)
+  --binary PATH    явный путь к бинарю rust-inquisitor
+  --build          сначала собрать бинарь из этого репозитория
+Установка есть и в самом бинаре: rust-inquisitor install-passive [--mode ...]
+Откат: ./uninstall-passive.sh или rust-inquisitor uninstall-passive
+EOF
+      else
+        cat <<'EOF'
+install-passive.sh — enables rust-inquisitor passively, nothing to launch by hand.
+  --mode wrapper   (default) wrapper keys in $CARGO_HOME/config.toml
+  --mode shim      cargo symlink + PATH in ~/.bashrc / ~/.zshrc
+  --mode both      both modes at once (redundant)
+  --binary PATH    explicit path to the rust-inquisitor binary
+  --build          build the binary from this repository first
+The binary can also set itself up: rust-inquisitor install-passive [--mode ...]
+Undo: ./uninstall-passive.sh or rust-inquisitor uninstall-passive
+EOF
+      fi
       exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -57,9 +107,9 @@ case "$mode" in wrapper|shim|both) ;; *) echo "unknown --mode: $mode" >&2; exit 
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 cfg="$cargo_home/config.toml"
 
-# --- найти/собрать бинарь ---------------------------------------------------
+# --- locate/build the binary ---------------------------------------------------
 if [ "$build" = 1 ]; then
-  echo "[rust-inquisitor] собираю бинарь из $SCRIPT_DIR …"
+  msg "[rust-inquisitor] building the binary from $SCRIPT_DIR …" "[rust-inquisitor] собираю бинарь из $SCRIPT_DIR …"
   cargo install --path "$SCRIPT_DIR" --force
   binary="$cargo_home/bin/rust-inquisitor"
 fi
@@ -71,8 +121,8 @@ if [ -z "$binary" ]; then
   elif [ -x "$SCRIPT_DIR/target/release/rust-inquisitor" ]; then
     binary="$SCRIPT_DIR/target/release/rust-inquisitor"
   else
-    echo "error: не нашёл бинарь rust-inquisitor. Собери: cargo install --path $SCRIPT_DIR" >&2
-    echo "       или запусти установщик с --build, или укажи --binary PATH" >&2
+    msg "error: rust-inquisitor binary not found. Build it: cargo install --path $SCRIPT_DIR" "error: не нашёл бинарь rust-inquisitor. Собери: cargo install --path $SCRIPT_DIR" >&2
+    msg "       or run the installer with --build, or pass --binary PATH" "       или запусти установщик с --build, или укажи --binary PATH" >&2
     exit 1
   fi
 fi
@@ -80,17 +130,17 @@ case "$binary" in
   /*) ;;
   *) binary="$PWD/$binary" ;;
 esac
-[ -x "$binary" ] || { echo "error: $binary не исполняемый" >&2; exit 1; }
+[ -x "$binary" ] || { msg "error: $binary is not executable" "error: $binary не исполняемый" >&2; exit 1; }
 BIN_ABS="$(cd "$(dirname -- "$binary")" && pwd)/$(basename -- "$binary")"
-echo "[rust-inquisitor] бинарь: $BIN_ABS"
+msg "[rust-inquisitor] binary: $BIN_ABS" "[rust-inquisitor] бинарь: $BIN_ABS"
 
 toml_escape() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
-# --- режим wrapper: правка $CARGO_HOME/config.toml -------------------------
+# --- wrapper mode: editing $CARGO_HOME/config.toml -------------------------
 cfg_get() {
-  # значение ключа из конфига (plain rustc-wrapper или dotted build.rustc-wrapper)
+  # value of a key in the config (plain rustc-wrapper or dotted build.rustc-wrapper)
   local line value
   line="$(grep -E "^[[:space:]]*($1)[[:space:]]*=" "$cfg" 2>/dev/null | grep -vE '^[[:space:]]*#' | head -n 1 || true)"
   [ -n "$line" ] || return 0
@@ -107,7 +157,7 @@ install_wrapper() {
   mkdir -p "$cargo_home"
   [ -f "$cfg" ] || touch "$cfg"
   cp "$cfg" "$cfg.rust-inquisitor.bak.$(date +%Y%m%d%H%M%S).$$"
-  echo "[rust-inquisitor] бэкап: $cfg.rust-inquisitor.bak.*"
+  msg "[rust-inquisitor] backup: $cfg.rust-inquisitor.bak.*" "[rust-inquisitor] бэкап: $cfg.rust-inquisitor.bak.*"
 
   local rustc_state ws_state
   rustc_state="$(classify "$(cfg_get 'rustc-wrapper|build\.rustc-wrapper')")"
@@ -115,24 +165,24 @@ install_wrapper() {
 
   local keys=()
   if [ "$rustc_state" = other ] && [ "$ws_state" = other ]; then
-    echo "error: оба слота (rustc-wrapper и rustc-workspace-wrapper) уже заняты чужими врапперами:" >&2
+    msg "error: both slots (rustc-wrapper and rustc-workspace-wrapper) are already taken by other wrappers:" "error: оба слота (rustc-wrapper и rustc-workspace-wrapper) уже заняты чужими врапперами:" >&2
     echo "       rustc-wrapper = $(cfg_get 'rustc-wrapper|build\.rustc-wrapper')" >&2
     echo "       rustc-workspace-wrapper = $(cfg_get 'rustc-workspace-wrapper|build\.rustc-workspace-wrapper')" >&2
-    echo "       Освободи один вручную или встрой инквизитора в цепочку врапперов сам." >&2
+    msg "       Free one slot manually, or chain the inquisitor into the wrapper chain yourself." "       Освободи один вручную или встрой инквизитора в цепочку врапперов сам." >&2
     exit 1
   elif [ "$rustc_state" = other ]; then
-    echo "warning: rustc-wrapper уже занят ($(cfg_get 'rustc-wrapper|build\.rustc-wrapper')) — ставлю только workspace-wrapper." >&2
-    echo "         Учти: cargo clippy в этом случае инквизитора не унаследует (clippy-driver перезаписывает workspace-слот)." >&2
+    msg "warning: rustc-wrapper is already taken ($(cfg_get 'rustc-wrapper|build\.rustc-wrapper')) — installing only rustc-workspace-wrapper." "warning: rustc-wrapper уже занят ($(cfg_get 'rustc-wrapper|build\.rustc-wrapper')) — ставлю только workspace-wrapper." >&2
+    msg "         Note: cargo clippy will not inherit the inquisitor in this mode (clippy-driver overwrites the workspace slot)." "         Учти: cargo clippy в этом случае инквизитора не унаследует (clippy-driver перезаписывает workspace-слот)." >&2
     keys=(rustc-workspace-wrapper)
   elif [ "$ws_state" = other ]; then
-    echo "warning: rustc-workspace-wrapper уже занят ($(cfg_get 'rustc-workspace-wrapper|build\.rustc-workspace-wrapper')) — ставлю только rustc-wrapper." >&2
-    echo "         Учти: при включении разово сделай \`cargo clean\` в проектах — иначе уже собранные артефакты с варнингами не пересоберутся сами." >&2
+    msg "warning: rustc-workspace-wrapper is already taken ($(cfg_get 'rustc-workspace-wrapper|build\.rustc-workspace-wrapper')) — installing only rustc-wrapper." "warning: rustc-workspace-wrapper уже занят ($(cfg_get 'rustc-workspace-wrapper|build\.rustc-workspace-wrapper')) — ставлю только rustc-wrapper." >&2
+    msg "         Note: run \`cargo clean\` once per project when enabling — already-built artifacts with warnings will not rebuild on their own." "         Учти: при включении разово сделай \`cargo clean\` в проектах — иначе уже собранные артефакты с варнингами не пересоберутся сами." >&2
     keys=(rustc-wrapper)
   else
     keys=(rustc-wrapper rustc-workspace-wrapper)
   fi
 
-  # Оставляем только те ключи, которых ещё нет (ours/free без значения = нет строки)
+  # Keep only the keys that are not set yet (ours/free without a value means: no line)
   local todo=()
   local k v
   for k in "${keys[@]}"; do
@@ -141,7 +191,7 @@ install_wrapper() {
   done
 
   if [ "${#todo[@]}" -eq 0 ]; then
-    echo "[rust-inquisitor] ключи уже прописаны — ничего не меняю."
+    msg "[rust-inquisitor] wrapper keys already present — nothing to change." "[rust-inquisitor] ключи уже прописаны — ничего не меняю."
     return 0
   fi
 
@@ -160,24 +210,24 @@ install_wrapper() {
     END { if (!done) { print "[build]"; print ins } }
   ' "$cfg" > "$tmp"
   mv "$tmp" "$cfg"
-  echo "[rust-inquisitor] в $cfg прописано: ${todo[*]}"
+  msg "[rust-inquisitor] written to $cfg: ${todo[*]}" "[rust-inquisitor] в $cfg прописано: ${todo[*]}"
 
-  echo "[rust-inquisitor] в конфиге теперь:"
+  msg "[rust-inquisitor] wrapper keys in the config now:" "[rust-inquisitor] в конфиге теперь:"
   grep -E '^[[:space:]]*(rustc-wrapper|rustc-workspace-wrapper)[[:space:]]*=' "$cfg" | sed 's/^/    /' || true
 }
 
-# --- режим shim: симлинк cargo + PATH в rc ----------------------------------
+# --- shim mode: cargo symlink + PATH in rc files ----------------------------------
 install_shim() {
   local shim_dir="${RUST_INQUISITOR_SHIM_DIR:-$HOME/.local/bin/rust-inquisitor-shim}"
   mkdir -p "$shim_dir"
   ln -sfn "$BIN_ABS" "$shim_dir/cargo"
-  echo "[rust-inquisitor] шим: $shim_dir/cargo -> $BIN_ABS"
+  msg "[rust-inquisitor] shim: $shim_dir/cargo -> $BIN_ABS" "[rust-inquisitor] шим: $shim_dir/cargo -> $BIN_ABS"
 
   local rc touched=0
   for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
     [ -f "$rc" ] || continue
     if grep -qF "$SHIM_MARKER" "$rc"; then
-      echo "[rust-inquisitor] $rc уже содержит блок шима."
+      msg "[rust-inquisitor] $rc already contains the shim block." "[rust-inquisitor] $rc уже содержит блок шима."
       touched=1
       continue
     fi
@@ -186,7 +236,7 @@ install_shim() {
       printf 'export PATH="%s:$PATH"\n' "$shim_dir"
       printf '%s\n' "$SHIM_END"
     } >> "$rc"
-    echo "[rust-inquisitor] блок PATH добавлен в $rc"
+    msg "[rust-inquisitor] PATH block added to $rc" "[rust-inquisitor] блок PATH добавлен в $rc"
     touched=1
   done
   if [ "$touched" = 0 ]; then
@@ -195,18 +245,18 @@ install_shim() {
       printf 'export PATH="%s:$PATH"\n' "$shim_dir"
       printf '%s\n' "$SHIM_END"
     } >> "$HOME/.profile"
-    echo "[rust-inquisitor] блок PATH добавлен в $HOME/.profile (ни .bashrc, ни .zshrc не нашлось)"
+    msg "[rust-inquisitor] PATH block added to $HOME/.profile (no .bashrc or .zshrc found)" "[rust-inquisitor] блок PATH добавлен в $HOME/.profile (ни .bashrc, ни .zshrc не нашлось)"
   fi
-  echo "warning: перезапусти шелл (или source rc-файл), чтобы шим встал первым в PATH." >&2
+  msg "warning: restart your shell (or source the rc file) so the shim lands first in PATH." "warning: перезапусти шелл (или source rc-файл), чтобы шим встал первым в PATH." >&2
 }
 
 case "$mode" in
   wrapper) install_wrapper ;;
   shim) install_shim ;;
   both)
-    echo "warning: режим both — аудит шима плюс враппер: двойная работа, обычно достаточно одного." >&2
+    msg "warning: mode both — shim audit plus wrapper: duplicated work, one mode is usually enough." "warning: режим both — аудит шима плюс враппер: двойная работа, обычно достаточно одного." >&2
     install_wrapper
     install_shim
     ;;
 esac
-echo "[rust-inquisitor] ✅ пассивный режим включён. Откат: $SCRIPT_DIR/uninstall-passive.sh"
+msg "[rust-inquisitor] ✅ passive mode enabled. Undo: rust-inquisitor uninstall-passive (or $SCRIPT_DIR/uninstall-passive.sh)" "[rust-inquisitor] ✅ пассивный режим включён. Откат: rust-inquisitor uninstall-passive (или $SCRIPT_DIR/uninstall-passive.sh)"

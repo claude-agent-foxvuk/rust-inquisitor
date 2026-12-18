@@ -146,6 +146,12 @@ Examples:
   rust-inquisitor test
   rust-inquisitor run --bin app
 
+Passive setup built into the binary (no scripts needed):
+  rust-inquisitor install-passive               # wrapper keys in $CARGO_HOME/config.toml
+  rust-inquisitor install-passive --mode shim   # cargo shim first in PATH
+  rust-inquisitor install-passive --mode both   # both (usually redundant)
+  rust-inquisitor uninstall-passive             # remove what was installed
+
 Exit codes:
   0    clean: no errors, no warnings
   2    there were warnings -> escalated to ERRORS, build blocked
@@ -188,6 +194,12 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor clippy -- -D clippy::all
   rust-inquisitor test
   rust-inquisitor run --bin app
+
+Пассивная установка, встроенная в бинарь (скрипты не нужны):
+  rust-inquisitor install-passive               # ключи в config.toml
+  rust-inquisitor install-passive --mode shim   # шим cargo в PATH
+  rust-inquisitor install-passive --mode both   # и то и другое (обычно избыточно)
+  rust-inquisitor uninstall-passive             # снять установленное
 
 Коды выхода:
   0    чисто: ни ошибок, ни предупреждений
@@ -785,6 +797,824 @@ fn exec_cargo(args: &[String], cargo_cmd: &Path) -> i32 {
     }
 }
 
+// ---------- built-in passive installer ----------
+
+const WRAPPER_MARKER: &str = "# >>> rust-inquisitor passive (managed by install-passive.sh)";
+const SHIM_MARKER: &str = "# >>> rust-inquisitor cargo shim (managed by install-passive.sh)";
+const SHIM_END: &str = "# <<< rust-inquisitor cargo shim";
+const WRAPPER_KEYS: [&str; 2] = ["rustc-wrapper", "rustc-workspace-wrapper"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassiveMode {
+    Wrapper,
+    Shim,
+    Both,
+}
+
+fn next_value(
+    inline: Option<String>,
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<String, String> {
+    match inline {
+        Some(v) => Ok(v),
+        None => {
+            *i += 1;
+            args.get(*i).cloned().ok_or_else(|| flag.to_string())
+        }
+    }
+}
+
+/// Parse `install-passive`/`uninstall-passive` arguments:
+/// `--mode wrapper|shim|both`, `--binary PATH`.
+/// Returns Err(offending token) on anything unknown or missing a value.
+fn parse_passive_args(
+    args: &[String],
+    default: PassiveMode,
+) -> Result<(PassiveMode, Option<String>), String> {
+    let mut mode = default;
+    let mut binary: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].clone();
+        let (flag, inline): (String, Option<String>) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (a.clone(), None),
+        };
+        match flag.as_str() {
+            "--mode" => {
+                let v = next_value(inline, args, &mut i, "--mode")?;
+                mode = match v.as_str() {
+                    "wrapper" => PassiveMode::Wrapper,
+                    "shim" => PassiveMode::Shim,
+                    "both" => PassiveMode::Both,
+                    _ => return Err(v),
+                };
+            }
+            "--binary" => {
+                binary = Some(next_value(inline, args, &mut i, "--binary")?);
+            }
+            _ => return Err(a),
+        }
+        i += 1;
+    }
+    Ok((mode, binary))
+}
+
+fn toml_basic_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Value of one assignment `key = ...` (plain or dotted `build.key`) on a line.
+fn assignment_value(line: &str, key: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') {
+        return None;
+    }
+    let dotted = format!("build.{key}");
+    for lhs in [key, dotted.as_str()] {
+        let Some(rest) = trimmed.strip_prefix(lhs) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            return Some(quoted[..end].replace("\\\"", "\"").replace("\\\\", "\\"));
+        }
+        let value = rest.split('#').next()?.trim();
+        if !value.is_empty() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Value of `key` anywhere in a config text (first assignment wins).
+fn config_value(config: &str, key: &str) -> Option<String> {
+    config.lines().find_map(|line| assignment_value(line, key))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyState {
+    Free,
+    Ours,
+    Other(String),
+}
+
+fn key_state(config: &str, key: &str, exe: &str) -> KeyState {
+    match config_value(config, key) {
+        None => KeyState::Free,
+        Some(v) if v == exe => KeyState::Ours,
+        Some(v) => KeyState::Other(v),
+    }
+}
+
+struct WrapperInstallPlan {
+    text: String,
+    todo: Vec<&'static str>,
+    foreign: Vec<(&'static str, String)>,
+    already: Vec<&'static str>,
+}
+
+/// Plan inserting our wrapper keys into a cargo config text.
+/// Foreign keys are never touched; existing `[build]` section is reused,
+/// otherwise one is appended at the end (with the shared marker comment,
+/// so the shell uninstaller recognizes these lines too).
+fn plan_wrapper_install(config: &str, exe: &str) -> WrapperInstallPlan {
+    let mut todo = Vec::new();
+    let mut foreign = Vec::new();
+    let mut already = Vec::new();
+    for key in WRAPPER_KEYS {
+        match key_state(config, key, exe) {
+            KeyState::Free => todo.push(key),
+            KeyState::Ours => already.push(key),
+            KeyState::Other(v) => foreign.push((key, v)),
+        }
+    }
+    if todo.is_empty() {
+        return WrapperInstallPlan {
+            text: config.to_string(),
+            todo,
+            foreign,
+            already,
+        };
+    }
+    let mut block: Vec<String> = vec![WRAPPER_MARKER.to_string()];
+    for key in &todo {
+        block.push(format!("{key} = {}", toml_basic_string(exe)));
+    }
+    let mut lines: Vec<String> = config.lines().map(str::to_string).collect();
+    match lines.iter().position(|l| l.trim() == "[build]") {
+        Some(idx) => {
+            for (off, bline) in block.iter().enumerate() {
+                lines.insert(idx + 1 + off, bline.clone());
+            }
+        }
+        None => {
+            lines.push("[build]".to_string());
+            lines.extend(block);
+        }
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    WrapperInstallPlan {
+        text,
+        todo,
+        foreign,
+        already,
+    }
+}
+
+/// Drop our marker lines and wrapper assignments whose value contains `needle`.
+/// Unchanged input is returned byte-for-byte.
+fn remove_wrapper_lines(config: &str, needle: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut changed = false;
+    for line in config.lines() {
+        if line.trim() == WRAPPER_MARKER {
+            changed = true;
+            continue;
+        }
+        let ours = WRAPPER_KEYS
+            .iter()
+            .any(|key| assignment_value(line, key).is_some_and(|v| v.contains(needle)));
+        if ours {
+            changed = true;
+        } else {
+            out.push(line);
+        }
+    }
+    if !changed {
+        return config.to_string();
+    }
+    let mut text = out.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+fn append_shim_block(rc: &str, shim_dir: &str) -> String {
+    if rc.lines().any(|l| l == SHIM_MARKER) {
+        return rc.to_string();
+    }
+    let mut out = rc.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(SHIM_MARKER);
+    out.push('\n');
+    out.push_str(&format!("export PATH=\"{shim_dir}:$PATH\""));
+    out.push('\n');
+    out.push_str(SHIM_END);
+    out.push('\n');
+    out
+}
+
+fn remove_shim_block(rc: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut skip = false;
+    let mut changed = false;
+    for line in rc.lines() {
+        if line == SHIM_MARKER {
+            skip = true;
+            changed = true;
+            continue;
+        }
+        if line == SHIM_END {
+            skip = false;
+            continue;
+        }
+        if !skip {
+            out.push(line);
+        }
+    }
+    if !changed {
+        return rc.to_string();
+    }
+    let mut text = out.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+fn home_dir() -> Option<PathBuf> {
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(v) = env::var_os(var).filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(v));
+        }
+    }
+    None
+}
+
+fn cargo_home_dir() -> Option<PathBuf> {
+    match env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        Some(v) => Some(PathBuf::from(v)),
+        None => home_dir().map(|h| h.join(".cargo")),
+    }
+}
+
+fn exe_path_string() -> String {
+    env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "rust-inquisitor".to_string())
+}
+
+/// Copy `path` to `<name>.rust-inquisitor.bak.<unix-seconds>.<pid>` next to it.
+fn backup_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = format!(
+        "{}.rust-inquisitor.bak.{secs}.{}",
+        path.file_name()?.to_string_lossy(),
+        std::process::id()
+    );
+    let backup = path.with_file_name(name);
+    std::fs::copy(path, &backup).ok()?;
+    Some(backup)
+}
+
+fn do_install_wrapper(exe: &str) -> bool {
+    let Some(cargo_home) = cargo_home_dir() else {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 💀 FATAL: cannot determine CARGO_HOME (set HOME or CARGO_HOME)",
+                "[rust-inquisitor] 💀 FATAL: не могу определить CARGO_HOME (задай HOME или CARGO_HOME)"
+            )
+        );
+        return false;
+    };
+    let cfg = cargo_home.join("config.toml");
+    if let Some(parent) = cfg.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: не смог создать {}: {e}",
+                parent.display()
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: failed to create {}: {e}",
+                parent.display()
+            );
+        }
+        return false;
+    }
+    let config = std::fs::read_to_string(&cfg).unwrap_or_default();
+    let plan = plan_wrapper_install(&config, exe);
+
+    if plan.foreign.len() == WRAPPER_KEYS.len() {
+        if is_russian() {
+            eprintln!(
+                "error: оба слота (rustc-wrapper и rustc-workspace-wrapper) уже заняты чужими врапперами:"
+            );
+            for (k, v) in &plan.foreign {
+                eprintln!("       {k} = {v}");
+            }
+            eprintln!(
+                "       Освободи один вручную или встрой инквизитора в цепочку врапперов сам."
+            );
+        } else {
+            eprintln!(
+                "error: both slots (rustc-wrapper and rustc-workspace-wrapper) are already taken by other wrappers:"
+            );
+            for (k, v) in &plan.foreign {
+                eprintln!("       {k} = {v}");
+            }
+            eprintln!(
+                "       Free one slot manually, or chain the inquisitor into the wrapper chain yourself."
+            );
+        }
+        return false;
+    }
+    for (key, val) in &plan.foreign {
+        if *key == "rustc-wrapper" {
+            if is_russian() {
+                eprintln!(
+                    "warning: rustc-wrapper уже занят ({val}) — ставлю только workspace-wrapper."
+                );
+                eprintln!(
+                    "         Учти: cargo clippy в этом случае инквизитора не унаследует (clippy-driver перезаписывает workspace-слот)."
+                );
+            } else {
+                eprintln!(
+                    "warning: rustc-wrapper is already taken ({val}) — installing only rustc-workspace-wrapper."
+                );
+                eprintln!(
+                    "         Note: cargo clippy will not inherit the inquisitor in this mode (clippy-driver overwrites the workspace slot)."
+                );
+            }
+        } else if is_russian() {
+            eprintln!(
+                "warning: rustc-workspace-wrapper уже занят ({val}) — ставлю только rustc-wrapper."
+            );
+            eprintln!(
+                "         Учти: при включении разово сделай `cargo clean` в проектах — иначе уже собранные артефакты с варнингами не пересоберутся сами."
+            );
+        } else {
+            eprintln!(
+                "warning: rustc-workspace-wrapper is already taken ({val}) — installing only rustc-wrapper."
+            );
+            eprintln!(
+                "         Note: run `cargo clean` once per project when enabling — already-built artifacts with warnings will not rebuild on their own."
+            );
+        }
+    }
+    if !plan.already.is_empty() && !plan.todo.is_empty() {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] уже прописано: {}",
+                plan.already.join(", ")
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] already configured: {}",
+                plan.already.join(", ")
+            );
+        }
+    }
+    if plan.todo.is_empty() {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] wrapper keys already present — nothing to change.",
+                "[rust-inquisitor] ключи уже прописаны — ничего не меняю."
+            )
+        );
+        return true;
+    }
+    if let Some(b) = backup_file(&cfg) {
+        if is_russian() {
+            eprintln!("[rust-inquisitor] бэкап: {}", b.display());
+        } else {
+            eprintln!("[rust-inquisitor] backup: {}", b.display());
+        }
+    }
+    if let Err(e) = std::fs::write(&cfg, &plan.text) {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: не смог записать {}: {e}",
+                cfg.display()
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: failed to write {}: {e}",
+                cfg.display()
+            );
+        }
+        return false;
+    }
+    if is_russian() {
+        eprintln!(
+            "[rust-inquisitor] в {} прописано: {}",
+            cfg.display(),
+            plan.todo.join(", ")
+        );
+    } else {
+        eprintln!(
+            "[rust-inquisitor] written to {}: {}",
+            cfg.display(),
+            plan.todo.join(", ")
+        );
+    }
+    true
+}
+
+#[cfg(windows)]
+fn make_shim_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[cfg(not(windows))]
+fn make_shim_link(target: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+fn shim_dir() -> Option<PathBuf> {
+    match env::var_os("RUST_INQUISITOR_SHIM_DIR").filter(|v| !v.is_empty()) {
+        Some(v) => Some(PathBuf::from(v)),
+        None => home_dir().map(|h| h.join(".local/bin/rust-inquisitor-shim")),
+    }
+}
+
+fn do_install_shim(exe: &str) -> bool {
+    let Some(dir) = shim_dir() else {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 💀 FATAL: cannot determine the home directory (set HOME)",
+                "[rust-inquisitor] 💀 FATAL: не могу определить домашнюю папку (задай HOME)"
+            )
+        );
+        return false;
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: не смог создать {}: {e}",
+                dir.display()
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: failed to create {}: {e}",
+                dir.display()
+            );
+        }
+        return false;
+    }
+    let link = dir.join("cargo");
+    if let Ok(md) = std::fs::symlink_metadata(&link) {
+        if md.is_dir() {
+            if is_russian() {
+                eprintln!(
+                    "[rust-inquisitor] 💀 FATAL: {} существует и является папкой",
+                    link.display()
+                );
+            } else {
+                eprintln!(
+                    "[rust-inquisitor] 💀 FATAL: {} exists and is a directory",
+                    link.display()
+                );
+            }
+            return false;
+        }
+        if let Err(e) = std::fs::remove_file(&link) {
+            if is_russian() {
+                eprintln!(
+                    "[rust-inquisitor] 💀 FATAL: не смог убрать старый {}: {e}",
+                    link.display()
+                );
+            } else {
+                eprintln!(
+                    "[rust-inquisitor] 💀 FATAL: failed to remove the old {}: {e}",
+                    link.display()
+                );
+            }
+            return false;
+        }
+    }
+    if let Err(e) = make_shim_link(Path::new(exe), &link) {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: не смог создать симлинк {}: {e}",
+                link.display()
+            );
+            eprintln!(
+                "         На Windows нужны права администратора или режим разработчика; проще — режим wrapper: rust-inquisitor install-passive"
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: failed to create the {} symlink: {e}",
+                link.display()
+            );
+            eprintln!(
+                "         On Windows this needs administrator rights or Developer Mode; the wrapper mode is easier: rust-inquisitor install-passive"
+            );
+        }
+        return false;
+    }
+    if is_russian() {
+        eprintln!("[rust-inquisitor] шим: {} -> {}", link.display(), exe);
+    } else {
+        eprintln!("[rust-inquisitor] shim: {} -> {}", link.display(), exe);
+    }
+
+    #[cfg(windows)]
+    {
+        if is_russian() {
+            eprintln!(
+                "         Добавь {} первым в PATH вручную и открой новый терминал.",
+                dir.display()
+            );
+        } else {
+            eprintln!(
+                "         Add {} first in PATH manually and open a new terminal.",
+                dir.display()
+            );
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(home) = home_dir() else {
+            return false;
+        };
+        let dir_str = dir.to_string_lossy();
+        let mut touched = false;
+        for name in [".bashrc", ".zshrc"] {
+            let rc = home.join(name);
+            if !rc.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&rc).unwrap_or_default();
+            if text.lines().any(|l| l == SHIM_MARKER) {
+                if is_russian() {
+                    eprintln!("[rust-inquisitor] {} уже содержит блок шима.", rc.display());
+                } else {
+                    eprintln!(
+                        "[rust-inquisitor] {} already contains the shim block.",
+                        rc.display()
+                    );
+                }
+                touched = true;
+                continue;
+            }
+            if std::fs::write(&rc, append_shim_block(&text, &dir_str)).is_ok() {
+                if is_russian() {
+                    eprintln!("[rust-inquisitor] блок PATH добавлен в {}", rc.display());
+                } else {
+                    eprintln!("[rust-inquisitor] PATH block added to {}", rc.display());
+                }
+                touched = true;
+            }
+        }
+        if !touched {
+            let rc = home.join(".profile");
+            let text = std::fs::read_to_string(&rc).unwrap_or_default();
+            if std::fs::write(&rc, append_shim_block(&text, &dir_str)).is_ok() {
+                if is_russian() {
+                    eprintln!(
+                        "[rust-inquisitor] блок PATH добавлен в {} (ни .bashrc, ни .zshrc не нашлось)",
+                        rc.display()
+                    );
+                } else {
+                    eprintln!(
+                        "[rust-inquisitor] PATH block added to {} (no .bashrc or .zshrc found)",
+                        rc.display()
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "{}",
+            pick(
+                "warning: restart your shell (or source the rc file) so the shim lands first in PATH.",
+                "warning: перезапусти шелл (или source rc-файл), чтобы шим встал первым в PATH."
+            )
+        );
+        true
+    }
+}
+
+fn do_uninstall_wrapper(binary: &Option<String>) -> bool {
+    let Some(cargo_home) = cargo_home_dir() else {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 💀 FATAL: cannot determine CARGO_HOME (set HOME or CARGO_HOME)",
+                "[rust-inquisitor] 💀 FATAL: не могу определить CARGO_HOME (задай HOME или CARGO_HOME)"
+            )
+        );
+        return false;
+    };
+    let cfg = cargo_home.join("config.toml");
+    if !cfg.is_file() {
+        if is_russian() {
+            eprintln!("[rust-inquisitor] {} нет — пропускаю.", cfg.display());
+        } else {
+            eprintln!(
+                "[rust-inquisitor] {} does not exist — skipping.",
+                cfg.display()
+            );
+        }
+        return true;
+    }
+    let config = std::fs::read_to_string(&cfg).unwrap_or_default();
+    let needle = binary.as_deref().unwrap_or("rust-inquisitor");
+    let new_text = remove_wrapper_lines(&config, needle);
+    if new_text == config {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] в {} наших строк не нашлось — без изменений.",
+                cfg.display()
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] no inquisitor lines found in {} — unchanged.",
+                cfg.display()
+            );
+        }
+        return true;
+    }
+    if let Some(b) = backup_file(&cfg) {
+        if is_russian() {
+            eprintln!("[rust-inquisitor] бэкап: {}", b.display());
+        } else {
+            eprintln!("[rust-inquisitor] backup: {}", b.display());
+        }
+    }
+    if let Err(e) = std::fs::write(&cfg, &new_text) {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: не смог записать {}: {e}",
+                cfg.display()
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL: failed to write {}: {e}",
+                cfg.display()
+            );
+        }
+        return false;
+    }
+    if is_russian() {
+        eprintln!("[rust-inquisitor] строки в {} убраны.", cfg.display());
+        eprintln!(
+            "warning: в проектах артефакты пересоберутся при следующем изменении враппера; при желании — cargo clean."
+        );
+    } else {
+        eprintln!("[rust-inquisitor] lines removed from {}.", cfg.display());
+        eprintln!(
+            "warning: project artifacts will rebuild on the next wrapper change; run `cargo clean` if you want it now."
+        );
+    }
+    true
+}
+
+fn do_uninstall_shim() -> bool {
+    let Some(dir) = shim_dir() else {
+        return false;
+    };
+    let link = dir.join("cargo");
+    if std::fs::symlink_metadata(&link).is_ok_and(|md| md.file_type().is_symlink()) {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                if is_russian() {
+                    eprintln!("[rust-inquisitor] шим удалён: {}", dir.display());
+                } else {
+                    eprintln!("[rust-inquisitor] shim removed: {}", dir.display());
+                }
+            }
+            Err(e) => {
+                if is_russian() {
+                    eprintln!(
+                        "[rust-inquisitor] 💀 FATAL: не смог удалить шим {}: {e}",
+                        dir.display()
+                    );
+                } else {
+                    eprintln!(
+                        "[rust-inquisitor] 💀 FATAL: failed to remove the shim {}: {e}",
+                        dir.display()
+                    );
+                }
+                return false;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(home) = home_dir() {
+        for name in [".bashrc", ".zshrc", ".profile"] {
+            let rc = home.join(name);
+            if !rc.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&rc).unwrap_or_default();
+            if !text.lines().any(|l| l == SHIM_MARKER) {
+                continue;
+            }
+            if std::fs::write(&rc, remove_shim_block(&text)).is_ok() {
+                if is_russian() {
+                    eprintln!("[rust-inquisitor] блок шима убран из {}", rc.display());
+                } else {
+                    eprintln!("[rust-inquisitor] shim block removed from {}", rc.display());
+                }
+            }
+        }
+    }
+    true
+}
+
+fn passive_usage_error(bad: &str, command: &str) -> i32 {
+    if is_russian() {
+        eprintln!("error: неизвестная опция или режим: {bad}");
+        eprintln!(
+            "Использование: rust-inquisitor {command} [--mode wrapper|shim|both] [--binary PATH]"
+        );
+    } else {
+        eprintln!("error: unknown option or mode: {bad}");
+        eprintln!("Usage: rust-inquisitor {command} [--mode wrapper|shim|both] [--binary PATH]");
+    }
+    2
+}
+
+fn install_passive(args: &[String]) -> i32 {
+    let (mode, _) = match parse_passive_args(args, PassiveMode::Wrapper) {
+        Ok(v) => v,
+        Err(bad) => return passive_usage_error(&bad, "install-passive"),
+    };
+    let exe = exe_path_string();
+    if is_russian() {
+        eprintln!("[rust-inquisitor] бинарь: {exe}");
+    } else {
+        eprintln!("[rust-inquisitor] binary: {exe}");
+    }
+    let mut ok = true;
+    if mode == PassiveMode::Both {
+        eprintln!(
+            "{}",
+            pick(
+                "warning: mode both — shim audit plus wrapper: duplicated work, one mode is usually enough.",
+                "warning: режим both — аудит шима плюс враппер: двойная работа, обычно достаточно одного."
+            )
+        );
+    }
+    if matches!(mode, PassiveMode::Wrapper | PassiveMode::Both) {
+        ok = do_install_wrapper(&exe) && ok;
+    }
+    if matches!(mode, PassiveMode::Shim | PassiveMode::Both) {
+        ok = do_install_shim(&exe) && ok;
+    }
+    if !ok {
+        return 1;
+    }
+    eprintln!(
+        "{}",
+        pick(
+            "[rust-inquisitor] ✅ passive mode enabled. Undo: rust-inquisitor uninstall-passive",
+            "[rust-inquisitor] ✅ пассивный режим включён. Откат: rust-inquisitor uninstall-passive"
+        )
+    );
+    0
+}
+
+fn uninstall_passive(args: &[String]) -> i32 {
+    let (mode, binary) = match parse_passive_args(args, PassiveMode::Both) {
+        Ok(v) => v,
+        Err(bad) => return passive_usage_error(&bad, "uninstall-passive"),
+    };
+    let mut ok = true;
+    if matches!(mode, PassiveMode::Wrapper | PassiveMode::Both) {
+        ok = do_uninstall_wrapper(&binary) && ok;
+    }
+    if matches!(mode, PassiveMode::Shim | PassiveMode::Both) {
+        ok = do_uninstall_shim() && ok;
+    }
+    if !ok {
+        return 1;
+    }
+    eprintln!(
+        "{}",
+        pick(
+            "[rust-inquisitor] ✅ passive mode removed. Restart your shell (shim mode).",
+            "[rust-inquisitor] ✅ пассивный режим снят. Перезапусти шелл (для режима shim)."
+        )
+    );
+    0
+}
+
 // ---------- CLI (explicit mode and cargo shim) ----------
 
 fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
@@ -827,6 +1657,14 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
 
     let sub = argv[i].clone();
     let rest: Vec<String> = argv[i + 1..].to_vec();
+
+    // Built-in passive installer (no shell scripts needed).
+    if sub == "install-passive" {
+        return install_passive(&rest);
+    }
+    if sub == "uninstall-passive" {
+        return uninstall_passive(&rest);
+    }
 
     // Non-compiler commands skip the audit and pass straight through.
     if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
@@ -1069,5 +1907,127 @@ mod tests {
         assert_eq!(lang_from_list("de:ru_RU"), Some(Ru));
         assert_eq!(lang_from_list("de:fr"), None);
         assert_eq!(lang_from_list(":ru"), Some(Ru));
+    }
+
+    #[test]
+    fn wrapper_install_into_empty_and_existing_build() {
+        let exe = "/opt/bin/rust-inquisitor";
+        let plan = plan_wrapper_install("", exe);
+        assert!(plan.text.contains("[build]"), ":\n{}", plan.text);
+        assert!(
+            plan.text
+                .contains("rustc-wrapper = \"/opt/bin/rust-inquisitor\"")
+        );
+        assert!(
+            plan.text
+                .contains("rustc-workspace-wrapper = \"/opt/bin/rust-inquisitor\"")
+        );
+        assert_eq!(plan.todo.len(), 2);
+
+        let cfg = "[build]\njobs = 4\n";
+        let plan = plan_wrapper_install(cfg, exe);
+        assert!(
+            plan.text.contains("jobs = 4"),
+            "jobs preserved:\n{}",
+            plan.text
+        );
+        let build_at = plan.text.find("[build]").unwrap();
+        assert!(build_at < plan.text.find("jobs").unwrap());
+        assert!(build_at < plan.text.find("rustc-wrapper").unwrap());
+    }
+
+    #[test]
+    fn wrapper_install_respects_foreign_and_ours() {
+        let exe = "/opt/bin/rust-inquisitor";
+        let cfg = "[build]\nrustc-wrapper = \"/usr/bin/sccache\"\n";
+        let plan = plan_wrapper_install(cfg, exe);
+        assert_eq!(plan.todo, ["rustc-workspace-wrapper"]);
+        assert_eq!(plan.foreign.len(), 1);
+        assert_eq!(plan.foreign[0].0, "rustc-wrapper");
+        assert!(
+            plan.text.contains("sccache"),
+            "foreign line untouched:\n{}",
+            plan.text
+        );
+        assert!(plan.text.contains("rustc-workspace-wrapper ="));
+
+        let cfg2 = "[build]\nrustc-wrapper = \"/opt/bin/rust-inquisitor\"\nrustc-workspace-wrapper = \"/opt/bin/rust-inquisitor\"\n";
+        let plan2 = plan_wrapper_install(cfg2, exe);
+        assert!(plan2.todo.is_empty());
+        assert_eq!(plan2.already.len(), 2);
+        assert_eq!(plan2.text, cfg2, "idempotent: text unchanged");
+
+        // Dotted form counts as occupied too.
+        let cfg3 = "build.rustc-wrapper = \"/usr/bin/sccache\"\n";
+        let plan3 = plan_wrapper_install(cfg3, exe);
+        assert_eq!(plan3.foreign.len(), 1);
+        assert_eq!(plan3.todo, ["rustc-workspace-wrapper"]);
+
+        // Windows paths are escaped in TOML basic strings.
+        let plan4 = plan_wrapper_install("", r"C:\Users\me\.cargo\bin\rust-inquisitor.exe");
+        assert!(
+            plan4
+                .text
+                .contains(r#"rustc-wrapper = "C:\\Users\\me\\.cargo\\bin\\rust-inquisitor.exe""#),
+            "escaped:\n{}",
+            plan4.text
+        );
+    }
+
+    #[test]
+    fn wrapper_uninstall_removes_only_ours() {
+        let cfg = "[build]\njobs = 4\n# >>> rust-inquisitor passive (managed by install-passive.sh)\nrustc-wrapper = \"/opt/bin/rust-inquisitor\"\nrustc-workspace-wrapper = \"/usr/bin/sccache\"\n";
+        let out = remove_wrapper_lines(cfg, "rust-inquisitor");
+        assert!(out.contains("jobs = 4"), "jobs kept:\n{out}");
+        assert!(out.contains("sccache"), "foreign kept:\n{out}");
+        assert!(
+            !out.contains("/opt/bin/rust-inquisitor"),
+            "ours gone:\n{out}"
+        );
+        assert!(
+            !out.contains("rust-inquisitor passive"),
+            "marker gone:\n{out}"
+        );
+        // Nothing to remove -> byte-for-byte unchanged.
+        assert_eq!(remove_wrapper_lines(&out, "rust-inquisitor"), out);
+    }
+
+    #[test]
+    fn shim_block_append_and_remove() {
+        let rc = "export EDITOR=vim\n";
+        let with = append_shim_block(rc, "/home/u/.local/bin/rust-inquisitor-shim");
+        assert!(with.contains(SHIM_MARKER));
+        assert!(with.contains("export EDITOR=vim"));
+        assert_eq!(append_shim_block(&with, "/x"), with, "idempotent");
+        let gone = remove_shim_block(&with);
+        assert!(!gone.contains("rust-inquisitor-shim"));
+        assert!(gone.contains("export EDITOR=vim"));
+    }
+
+    #[test]
+    fn passive_args_parsing() {
+        let v = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_passive_args(&v(&[]), PassiveMode::Wrapper).unwrap().0,
+            PassiveMode::Wrapper
+        );
+        assert_eq!(
+            parse_passive_args(&v(&["--mode", "shim"]), PassiveMode::Wrapper)
+                .unwrap()
+                .0,
+            PassiveMode::Shim
+        );
+        assert_eq!(
+            parse_passive_args(&v(&["--mode=both"]), PassiveMode::Wrapper)
+                .unwrap()
+                .0,
+            PassiveMode::Both
+        );
+        assert!(parse_passive_args(&v(&["--mode", "bogus"]), PassiveMode::Wrapper).is_err());
+        assert!(parse_passive_args(&v(&["--wat"]), PassiveMode::Wrapper).is_err());
+        assert!(parse_passive_args(&v(&["--mode"]), PassiveMode::Wrapper).is_err());
+        let (_, bin) =
+            parse_passive_args(&v(&["--binary", "/x/rust-inquisitor"]), PassiveMode::Both).unwrap();
+        assert_eq!(bin.as_deref(), Some("/x/rust-inquisitor"));
     }
 }
