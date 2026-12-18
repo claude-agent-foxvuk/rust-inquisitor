@@ -1,0 +1,21 @@
+[package]
+name = "rust-inquisitor"
+version = "0.2.0"
+# Rust 2024 edition (стабильна с 1.85). let-chains, которыми пользуется код, требуют 1.88.
+edition = "2024"
+# MSRV: минимум для сборки. Свежайший stable для разработки пинится в rust-toolchain.toml.
+rust-version = "1.88"
+description = "Aggressive Cargo wrapper: warnings are errors, errors are fatal errors"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/claude-agent-foxvuk/rust-inquisitor"
+homepage = "https://github.com/claude-agent-foxvuk/rust-inquisitor"
+keywords = ["cargo", "wrapper", "warnings", "ci", "lint"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+# Намеренно пусто: пакет ставится офлайн одной командой `cargo install --path .`,
+# а «самая свежая версия» у нулевых зависимостей не устаревает.
+
+[profile.release]
+opt-level = 3

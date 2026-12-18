@@ -1,0 +1,16 @@
+# Пример: пассивный инквизитор только для одного проекта.
+# Скопируй в <проект>/.cargo/config.toml и запускай cargo из корня проекта.
+#
+# Имя без пути ищется в PATH (например, после `cargo install --path .`
+# бинарь лежит в ~/.cargo/bin). Если бинарь в другом месте — укажи абсолютный путь.
+#
+# Один workspace-ключ накрывает build/test/run/check проекта (и при включении
+# сбрасывает его кэш), но НЕ cargo clippy: clippy-driver перезаписывает
+# workspace-враппер. Для clippy нужен ещё и rustc-wrapper (см. install-passive.sh):
+#
+# [build]
+# rustc-wrapper = "rust-inquisitor"
+# rustc-workspace-wrapper = "rust-inquisitor"
+
+[build]
+rustc-workspace-wrapper = "rust-inquisitor"
