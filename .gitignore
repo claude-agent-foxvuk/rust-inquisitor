@@ -1,2 +1,4 @@
 # Сборочные артефакты Cargo — не коммитим
 /target/
+rust-inquisitor.sarif
+*.rust-inquisitor-crab.bak

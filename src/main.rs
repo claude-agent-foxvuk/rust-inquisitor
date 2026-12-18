@@ -131,6 +131,7 @@ Usage:
   rust-inquisitor --allow-warnings <cargo-command> [...]   # forgive warnings (shameful)
   rust-inquisitor --strict <cargo-command> [...]          # strict audit (all targets, pedantic, forced lints)
   rust-inquisitor --github <cargo-command> [...]          # GitHub Actions annotations (::error/::warning)
+  rust-inquisitor --sarif[=path] <cargo-command> [...]    # write a SARIF 2.1.0 report
 
 Passive modes (nothing to launch):
   1) Globally, via cargo config (recommended):
@@ -158,6 +159,11 @@ Passive setup built into the binary (no scripts needed):
   rust-inquisitor doctor                        # diagnose the passive setup
   rust-inquisitor completions bash|zsh|fish|powershell   # print shell completions
   rust-inquisitor baseline                        # record current warnings as known
+  rust-inquisitor baseline --prune                   # drop fingerprints of fixed warnings
+
+Project config (.rust-inquisitor.toml, searched upward): strict, allow_warnings,
+baseline, crab, github. Precedence: flags > env > config > defaults.
+Defaults are maximally strict: strict mode is ON unless you turn it off.
 
 Exit codes:
   0    clean: no errors, no warnings
@@ -168,6 +174,7 @@ Environment variables:
   RUST_INQUISITOR_ALLOW_WARNINGS=1   do not block on warnings
   RUST_INQUISITOR_STRICT=1           strict audit (all targets, pedantic, force-warn)
   RUST_INQUISITOR_GITHUB=1           GitHub Actions annotations (auto-detects GITHUB_ACTIONS=true)
+  RUST_INQUISITOR_SARIF=path         write SARIF report ("1" = rust-inquisitor.sarif)
   RUST_INQUISITOR_NO_CRAB=1          disable the crab 🦀
   RUST_INQUISITOR_NO_TOUCH=1         do not touch .rs mtimes (audit may miss a warm cache)
   RUST_INQUISITOR_LANG=en|ru         message language (default: system locale)
@@ -190,6 +197,7 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor --allow-warnings <cargo-команда> [...]   # прощение ворнингов (стыд)
   rust-inquisitor --strict <cargo-команда> [...]          # строгий аудит (все цели, pedantic, force-warn)
   rust-inquisitor --github <cargo-команда> [...]          # аннотации GitHub Actions (::error/::warning)
+  rust-inquisitor --sarif[=path] <cargo-команда> [...]    # писать SARIF 2.1.0 отчёт
 
 Пассивные режимы (ничего запускать не надо):
   1) Глобально, через конфиг cargo (рекомендуется):
@@ -217,6 +225,11 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor doctor                        # диагностика пассивной установки
   rust-inquisitor completions bash|zsh|fish|powershell   # автодополнение шелла
   rust-inquisitor baseline                        # записать текущие варнинги как известные
+  rust-inquisitor baseline --prune                   # убрать отпечатки исправленных варнингов
+
+Конфиг проекта (.rust-inquisitor.toml, поиск вверх): strict, allow_warnings,
+baseline, crab, github. Приоритет: флаги > env > конфиг > дефолты.
+Дефолты максимально строгие: strict включён, пока явно не выключишь.
 
 Коды выхода:
   0    чисто: ни ошибок, ни предупреждений
@@ -227,6 +240,7 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   RUST_INQUISITOR_ALLOW_WARNINGS=1   не блокировать на предупреждениях
   RUST_INQUISITOR_STRICT=1           строгий аудит (все цели, pedantic, force-warn)
   RUST_INQUISITOR_GITHUB=1           аннотации GitHub Actions (авто-детект GITHUB_ACTIONS=true)
+  RUST_INQUISITOR_SARIF=path         писать SARIF отчёт ("1" = rust-inquisitor.sarif)
   RUST_INQUISITOR_NO_CRAB=1          отключить краба 🦀
   RUST_INQUISITOR_NO_TOUCH=1         не трогать mtime у .rs (аудит может пропустить кэш)
   RUST_INQUISITOR_LANG=en|ru         язык сообщений (по умолчанию — язык системы)
@@ -480,6 +494,19 @@ fn is_self_nesting(argv0_name: &str, compiler: &str) -> bool {
     !argv0_name.is_empty() && base_name(compiler).as_deref() == Some(argv0_name)
 }
 
+/// Passive rustdoc mode: cargo was told `build.rustdoc = "<this binary>"`
+/// and invokes us directly with rustdoc arguments (no leading compiler
+/// path, but --crate-name and a .rs input are present).
+fn is_rustdoc_wrapper_invocation(args: &[String]) -> bool {
+    args.first().is_some_and(|a| a.starts_with('-'))
+        && args.iter().any(|a| a == "--crate-name")
+        && args.iter().any(|a| a.ends_with(".rs"))
+}
+
+fn run_rustdoc_wrapper(args: &[String]) -> i32 {
+    run_compiler_with("rustdoc", args, "")
+}
+
 fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
     let Some((compiler, compiler_args)) = args.split_first() else {
         eprintln!(
@@ -491,6 +518,10 @@ fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
         );
         return EXIT_COMPILER_FAILURE;
     };
+    run_compiler_with(compiler, compiler_args, argv0_name)
+}
+
+fn run_compiler_with(compiler: &str, compiler_args: &[String], argv0_name: &str) -> i32 {
     if is_self_nesting(argv0_name, compiler) {
         return match Command::new(compiler).args(compiler_args).status() {
             Ok(status) => status.code().unwrap_or(EXIT_COMPILER_FAILURE),
@@ -514,7 +545,9 @@ fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
     // Strict mode (env only here): inject the same --force-warn flags into
     // real compilations. Probes (-vV/--print) have no --crate-name and are
     // left alone; under clippy-driver the flags go after the rustc token.
-    let augmented_args: Vec<String> = if env_flag("RUST_INQUISITOR_STRICT")
+    let (_, project_cfg) = load_project_config(&find_manifest_dir(&[]));
+    let augmented_args: Vec<String> = if resolve_strict(false, &project_cfg)
+        && compiler != "rustdoc"
         && compiler_args.iter().any(|a| a == "--crate-name")
     {
         let clippy = base_name(compiler).is_some_and(|b| b.contains("clippy"));
@@ -883,10 +916,6 @@ fn github_annotation(
     format!("::{severity}{props}::{}\n", annotation_escape_data(message))
 }
 
-fn github_annotations_enabled() -> bool {
-    env_flag("RUST_INQUISITOR_GITHUB") || env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true")
-}
-
 /// 1% easter egg: a crab "eats" the (already clean) build. Purely cosmetic —
 /// the crab never touches files. Disable: RUST_INQUISITOR_NO_CRAB=1,
 /// summon on demand: RUST_INQUISITOR_CRAB=1.
@@ -894,24 +923,283 @@ fn crab_roll(seed: u64) -> bool {
     seed.is_multiple_of(100)
 }
 
-fn maybe_crab() {
-    if env_flag("RUST_INQUISITOR_NO_CRAB") {
-        return;
-    }
+fn crab_seed() -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let seed = now ^ (u64::from(std::process::id()) << 32) ^ (now >> 17);
-    if env_flag("RUST_INQUISITOR_CRAB") || crab_roll(seed) {
-        eprintln!(
-            "{}",
-            pick(
-                "[rust-inquisitor] 🦀 nom nom... a crab ate your code! (kidding, all intact — disable: RUST_INQUISITOR_NO_CRAB=1)",
-                "[rust-inquisitor] 🦀 ном-ном... краб съел твой код! (шутка, всё цело — отключить: RUST_INQUISITOR_NO_CRAB=1)"
-            )
-        );
+    now ^ (u64::from(std::process::id()) << 32) ^ (now >> 17)
+}
+
+/// (first eaten code-line index, how many code lines) for a file.
+fn crab_eat_plan(code_lines: usize, seed: u64) -> Option<(usize, usize)> {
+    if code_lines == 0 {
+        return None;
     }
+    let start = ((seed >> 16) as usize) % code_lines;
+    let count = (1 + ((seed >> 32) as usize) % 3).min(code_lines - start);
+    Some((start, count))
+}
+
+fn crab_backup_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".rust-inquisitor-crab.bak");
+    PathBuf::from(s)
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CrabMode {
+    Off,
+    Forced,
+    Roll,
+}
+
+fn crab_mode(cfg: &ProjectConfig) -> CrabMode {
+    if env_flag("RUST_INQUISITOR_NO_CRAB") {
+        CrabMode::Off
+    } else if env_flag("RUST_INQUISITOR_CRAB") {
+        CrabMode::Forced
+    } else if cfg.crab == Some(false) {
+        CrabMode::Off
+    } else {
+        CrabMode::Roll
+    }
+}
+
+/// Easter egg, ~1% on a passing audit: the crab REALLY eats 1–3 lines of a
+/// random local .rs file — but only after saving a byte-exact backup next
+/// to it and printing the restore command. Files that already have a crab
+/// backup are skipped. Disable: RUST_INQUISITOR_NO_CRAB=1 or
+/// `crab = false` in .rust-inquisitor.toml. Summon: RUST_INQUISITOR_CRAB=1.
+fn maybe_crab(manifest_dir: &Path) {
+    let (_, cfg) = load_project_config(manifest_dir);
+    let mode = crab_mode(&cfg);
+    if mode == CrabMode::Off {
+        return;
+    }
+    let seed = crab_seed();
+    if mode == CrabMode::Roll && !crab_roll(seed) {
+        return;
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_rs_files(&manifest_dir.join("src"), &mut files);
+    files.sort();
+    if !files.is_empty() {
+        let start_idx = (seed as usize) % files.len();
+        for k in 0..files.len() {
+            let path = &files[(start_idx + k) % files.len()];
+            let bak = crab_backup_path(path);
+            if bak.exists() {
+                continue;
+            }
+            let Ok(original) = std::fs::read(path) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&original).into_owned();
+            let lines: Vec<&str> = text.lines().collect();
+            let code_idx: Vec<usize> = lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| !l.trim().is_empty())
+                .map(|(i, _)| i)
+                .collect();
+            let Some((rel_start, count)) =
+                crab_eat_plan(code_idx.len(), seed.wrapping_add(k as u64))
+            else {
+                continue;
+            };
+            let first = code_idx[rel_start];
+            let last = code_idx[rel_start + count - 1];
+            let marker = pick(
+                &format!(
+                    "// 🦀 nom nom — {count} line(s) eaten by the crab. Byte-exact original: {} | Restore: mv {} {}",
+                    bak.display(),
+                    bak.display(),
+                    path.display()
+                ),
+                &format!(
+                    "// 🦀 ном-ном — съедено крабом строк: {count}. Байт-в-байт оригинал: {} | Вернуть: mv {} {}",
+                    bak.display(),
+                    bak.display(),
+                    path.display()
+                ),
+            )
+            .to_string();
+            let mut new_lines: Vec<&str> = lines[..first].to_vec();
+            new_lines.push(&marker);
+            new_lines.extend_from_slice(&lines[last + 1..]);
+            let mut new_text = new_lines.join("\n");
+            if text.ends_with('\n') {
+                new_text.push('\n');
+            }
+            if std::fs::write(&bak, &original).is_err() {
+                continue;
+            }
+            if std::fs::write(path, new_text).is_err() {
+                let _ = std::fs::remove_file(&bak);
+                continue;
+            }
+            if is_russian() {
+                eprintln!(
+                    "[rust-inquisitor] 🦀 КРАБ СЪЕЛ {count} СТРОК(И) ТВОЕГО КОДА!\n  файл: {}\n  оригинал байт-в-байт сохранён в: {}\n  вернуть: mv {} {}\n  прибить краба: RUST_INQUISITOR_NO_CRAB=1 или crab = false в .rust-inquisitor.toml",
+                    path.display(),
+                    bak.display(),
+                    bak.display(),
+                    path.display()
+                );
+            } else {
+                eprintln!(
+                    "[rust-inquisitor] 🦀 THE CRAB ATE {count} LINE(S) OF YOUR CODE!\n  file: {}\n  byte-exact original saved to: {}\n  restore it with: mv {} {}\n  kill the crab: RUST_INQUISITOR_NO_CRAB=1 or crab = false in .rust-inquisitor.toml",
+                    path.display(),
+                    bak.display(),
+                    bak.display(),
+                    path.display()
+                );
+            }
+            return;
+        }
+    }
+    eprintln!(
+        "{}",
+        pick(
+            "[rust-inquisitor] 🦀 nom nom... a crab looked at your code and decided to spare it. (disable: RUST_INQUISITOR_NO_CRAB=1)",
+            "[rust-inquisitor] 🦀 ном-ном... краб посмотрел на твой код и решил пощадить. (отключить: RUST_INQUISITOR_NO_CRAB=1)"
+        )
+    );
+}
+
+// ---------- project config (.rust-inquisitor.toml) ----------
+
+#[derive(Default)]
+struct ProjectConfig {
+    strict: Option<bool>,
+    allow_warnings: Option<bool>,
+    baseline: Option<PathBuf>,
+    crab: Option<bool>,
+    github: Option<bool>,
+}
+
+fn parse_config_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn env_bool_opt(name: &str) -> Option<bool> {
+    env::var(name).ok().and_then(|v| parse_config_bool(&v))
+}
+
+fn find_project_config(start: &Path) -> Option<PathBuf> {
+    let mut dir = if start.is_file() {
+        start.parent()?.to_path_buf()
+    } else {
+        start.to_path_buf()
+    };
+    loop {
+        let candidate = dir.join(".rust-inquisitor.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+fn parse_project_config_text(text: &str, base_dir: &Path) -> ProjectConfig {
+    let mut cfg = ProjectConfig::default();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        let value: &str = if let Some(rest) = value.strip_prefix('"') {
+            match rest.find('"') {
+                Some(end) => &rest[..end],
+                None => rest,
+            }
+        } else {
+            match value.find(" #") {
+                Some(idx) => value[..idx].trim(),
+                None => value,
+            }
+        };
+        match key {
+            "strict" => cfg.strict = parse_config_bool(value),
+            "allow_warnings" | "allow-warnings" => {
+                cfg.allow_warnings = parse_config_bool(value);
+            }
+            "crab" => cfg.crab = parse_config_bool(value),
+            "github" => cfg.github = parse_config_bool(value),
+            "baseline" if !value.is_empty() => {
+                let p = PathBuf::from(value);
+                cfg.baseline = Some(if p.is_absolute() { p } else { base_dir.join(p) });
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+fn load_project_config(start: &Path) -> (Option<PathBuf>, ProjectConfig) {
+    let Some(path) = find_project_config(start) else {
+        return (None, ProjectConfig::default());
+    };
+    let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let cfg = match std::fs::read_to_string(&path) {
+        Ok(text) => parse_project_config_text(&text, &base),
+        Err(_) => ProjectConfig::default(),
+    };
+    (Some(path), cfg)
+}
+
+/// Strictness resolution: CLI flag > env var > project config > default.
+/// The default is maximal strictness — strict mode is ON unless something
+/// explicitly turns it off (`strict = false` or RUST_INQUISITOR_STRICT=0).
+fn strict_from(cli_override: bool, env: Option<bool>, cfg: &ProjectConfig) -> bool {
+    if cli_override {
+        return true;
+    }
+    if let Some(v) = env {
+        return v;
+    }
+    cfg.strict.unwrap_or(true)
+}
+
+fn resolve_strict(cli_override: bool, cfg: &ProjectConfig) -> bool {
+    strict_from(cli_override, env_bool_opt("RUST_INQUISITOR_STRICT"), cfg)
+}
+
+fn resolve_allow_warnings(cli_or_env: bool, cfg: &ProjectConfig) -> bool {
+    cli_or_env || cfg.allow_warnings.unwrap_or(false)
+}
+
+fn resolve_github(cli_override: bool, cfg: &ProjectConfig) -> bool {
+    cli_override
+        || env_flag("RUST_INQUISITOR_GITHUB")
+        || cfg.github.unwrap_or(false)
+        || env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true")
 }
 
 fn load_baseline(path: &Path) -> Option<std::collections::HashSet<String>> {
@@ -926,10 +1214,12 @@ fn load_baseline(path: &Path) -> Option<std::collections::HashSet<String>> {
 }
 
 fn baseline_path_for(manifest_dir: &Path) -> PathBuf {
-    match env::var_os("RUST_INQUISITOR_BASELINE").filter(|v| !v.is_empty()) {
-        Some(v) => PathBuf::from(v),
-        None => manifest_dir.join(".rust-inquisitor-baseline"),
+    if let Some(v) = env::var_os("RUST_INQUISITOR_BASELINE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(v);
     }
+    let (_, cfg) = load_project_config(manifest_dir);
+    cfg.baseline
+        .unwrap_or_else(|| manifest_dir.join(".rust-inquisitor-baseline"))
 }
 
 // ---------- audit ----------
@@ -939,6 +1229,7 @@ struct AuditOptions {
     quiet: bool,
     strict: bool,
     github: bool,
+    sarif: Option<PathBuf>,
 }
 
 struct AuditResult {
@@ -1021,6 +1312,59 @@ fn find_manifest_dir(args: &[String]) -> PathBuf {
     }
 }
 
+struct SarifEntry {
+    rule: String,
+    level: &'static str,
+    message: String,
+    file: String,
+    line: Option<u32>,
+    col: Option<u32>,
+}
+
+fn build_sarif(entries: &[SarifEntry]) -> String {
+    let mut rules: Vec<&str> = entries.iter().map(|e| e.rule.as_str()).collect();
+    rules.sort_unstable();
+    rules.dedup();
+    let mut out = String::from(
+        "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"rust-inquisitor\",\"version\":\"",
+    );
+    out.push_str(env!("CARGO_PKG_VERSION"));
+    out.push_str("\",\"informationUri\":\"https://github.com/claude-agent-foxvuk/rust-inquisitor\",\"rules\":[");
+    for (i, rule) in rules.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"id\":\"{}\",\"shortDescription\":{{\"text\":\"{}\"}}}}",
+            json_escape(rule),
+            json_escape(rule)
+        ));
+    }
+    out.push_str("]}},\"results\":[");
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"ruleId\":\"{}\",\"level\":\"{}\",\"message\":{{\"text\":\"{}\"}}",
+            json_escape(&e.rule),
+            e.level,
+            json_escape(e.message.lines().next().unwrap_or(""))
+        ));
+        if !e.file.is_empty() {
+            out.push_str(&format!(
+                ",\"locations\":[{{\"physicalLocation\":{{\"artifactLocation\":{{\"uri\":\"{}\"}},\"region\":{{\"startLine\":{},\"startColumn\":{}}}}}}}]",
+                json_escape(&e.file),
+                e.line.unwrap_or(1).max(1),
+                e.col.unwrap_or(1).max(1)
+            ));
+        }
+        out.push('}');
+    }
+    out.push_str("]}]}\n");
+    out
+}
+
 fn run_audit(
     sub: &str,
     rest: &[String],
@@ -1086,6 +1430,7 @@ fn run_audit(
     // Diagnostics are buffered: stderr ("Checking…") is printed first, like cargo.
     let mut diagnostics: Vec<String> = Vec::new();
     let mut annotations: Vec<String> = Vec::new();
+    let mut sarif_entries: Vec<SarifEntry> = Vec::new();
 
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
@@ -1152,6 +1497,31 @@ fn run_audit(
                         msg.lines().next().unwrap_or(""),
                     ));
                 }
+                if opts.sarif.is_some() {
+                    let code = diagnostic_code(&line);
+                    let rule = if code.is_empty() {
+                        if is_error {
+                            "rustc-error"
+                        } else {
+                            "rustc-warning"
+                        }
+                        .to_string()
+                    } else {
+                        code
+                    };
+                    sarif_entries.push(SarifEntry {
+                        rule,
+                        level: if is_error || !effective_allow {
+                            "error"
+                        } else {
+                            "warning"
+                        },
+                        message: msg.lines().next().unwrap_or("").to_string(),
+                        file: json_string_field(&line, "file_name").unwrap_or_default(),
+                        line: json_u32_field(&line, "line_start"),
+                        col: json_u32_field(&line, "column_start"),
+                    });
+                }
                 if is_warning {
                     if known {
                         known_warnings += 1;
@@ -1192,6 +1562,16 @@ fn run_audit(
                     let severity = if effective_allow { "warning" } else { "error" };
                     annotations.push(github_annotation(severity, "", None, None, &cmsg));
                 }
+                if opts.sarif.is_some() {
+                    sarif_entries.push(SarifEntry {
+                        rule: "cargo-warning".to_string(),
+                        level: if effective_allow { "warning" } else { "error" },
+                        message: cmsg.clone(),
+                        file: String::new(),
+                        line: None,
+                        col: None,
+                    });
+                }
             }
         }
         if !opts.quiet {
@@ -1206,6 +1586,25 @@ fn run_audit(
             for a in &annotations {
                 eprint!("{a}");
             }
+        }
+    }
+
+    if let Some(sarif_path) = &opts.sarif {
+        let report = build_sarif(&sarif_entries);
+        if let Err(e) = std::fs::write(sarif_path, report) {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] ⚠️ failed to write SARIF {}: {e}",
+                        sarif_path.display()
+                    ),
+                    &format!(
+                        "[rust-inquisitor] ⚠️ не смог записать SARIF {}: {e}",
+                        sarif_path.display()
+                    )
+                )
+            );
         }
     }
 
@@ -2149,6 +2548,30 @@ fn doctor(_args: &[String]) -> i32 {
                 }
                 println!("  {key}: {label}");
             }
+            let rustdoc_label = match key_state(&config, "rustdoc", &exe) {
+                KeyState::Free => {
+                    if is_russian() {
+                        "не задан".to_string()
+                    } else {
+                        "not set".to_string()
+                    }
+                }
+                KeyState::Ours => {
+                    if is_russian() {
+                        "наш (этот бинарь)".to_string()
+                    } else {
+                        "ours (this binary)".to_string()
+                    }
+                }
+                KeyState::Other(v) => {
+                    if is_russian() {
+                        format!("чужой: {v}")
+                    } else {
+                        format!("foreign: {v}")
+                    }
+                }
+            };
+            println!("  rustdoc: {rustdoc_label}");
         }
         None => {
             if is_russian() {
@@ -2230,6 +2653,7 @@ fn doctor(_args: &[String]) -> i32 {
         }
     }
 
+    let (config_path, project_cfg) = load_project_config(&find_manifest_dir(&[]));
     let yes_no = |on: bool| -> &'static str {
         match (is_russian(), on) {
             (true, true) => "да",
@@ -2244,8 +2668,8 @@ fn doctor(_args: &[String]) -> i32 {
             yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
             yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
             yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
-            yes_no(env_flag("RUST_INQUISITOR_STRICT")),
-            yes_no(github_annotations_enabled())
+            yes_no(resolve_strict(false, &project_cfg)),
+            yes_no(resolve_github(false, &project_cfg))
         );
     } else {
         println!(
@@ -2253,9 +2677,26 @@ fn doctor(_args: &[String]) -> i32 {
             yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
             yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
             yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
-            yes_no(env_flag("RUST_INQUISITOR_STRICT")),
-            yes_no(github_annotations_enabled())
+            yes_no(resolve_strict(false, &project_cfg)),
+            yes_no(resolve_github(false, &project_cfg))
         );
+    }
+
+    match &config_path {
+        Some(p) => {
+            if is_russian() {
+                println!("конфиг проекта: {}", p.display());
+            } else {
+                println!("project config: {}", p.display());
+            }
+        }
+        None => {
+            if is_russian() {
+                println!("конфиг проекта: нет (дефолт: максимальная строгость)");
+            } else {
+                println!("project config: none (default: maximum strictness)");
+            }
+        }
     }
 
     println!(
@@ -2300,7 +2741,7 @@ const COMP_BASH: &str = r##"_rust_inquisitor() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline --allow-warnings --strict --github --help --version"
+    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline --allow-warnings --strict --github --sarif --help --version"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subs" -- "$cur") )
         return
@@ -2335,6 +2776,7 @@ _rust_inquisitor() {
     '--allow-warnings:forgive warnings'
     '--strict:strict audit (all targets, pedantic, force-warn)'
     '--github:GitHub Actions annotations'
+    '--sarif:write SARIF report'
     '--help:show help'
     '--version:show version'
   )
@@ -2349,13 +2791,14 @@ complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "
 complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
 complete -c rust-inquisitor -l strict -f -d "Strict audit (all targets, pedantic, force-warn)"
 complete -c rust-inquisitor -l github -f -d "GitHub Actions annotations"
+complete -c rust-inquisitor -l sarif -f -d "Write SARIF report"
 complete -c rust-inquisitor -l manifest-path -rF -d "Path to Cargo.toml"
 complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary"
 "##;
 
 const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','--allow-warnings','--strict','--github','--help','--version')
+    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','--allow-warnings','--strict','--github','--sarif','--help','--version')
     $subs -like "$wordToComplete*" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
@@ -2393,20 +2836,31 @@ fn completions(args: &[String]) -> i32 {
 }
 
 fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
-    let strict = env_flag("RUST_INQUISITOR_STRICT") || args.iter().any(|a| a == "--strict");
+    let strict_token = args.iter().any(|a| a == "--strict");
     let prune = args.iter().any(|a| a == "--prune");
+    let mut sarif: Option<PathBuf> = None;
+    for a in args {
+        if a == "--sarif" {
+            sarif = Some(PathBuf::from("rust-inquisitor.sarif"));
+        } else if let Some(v) = a.strip_prefix("--sarif=") {
+            sarif = Some(PathBuf::from(v));
+        }
+    }
     let own_args: Vec<String> = args
         .iter()
-        .filter(|a| !matches!(a.as_str(), "--strict" | "--prune"))
+        .filter(|a| {
+            !matches!(a.as_str(), "--strict" | "--prune" | "--sarif") && !a.starts_with("--sarif=")
+        })
         .cloned()
         .collect();
-    let (sub, rest): (&str, Vec<String>) = if own_args.first().map(String::as_str) == Some("clippy")
-    {
-        ("clippy", own_args[1..].to_vec())
-    } else {
-        ("build", own_args)
+    let (sub, rest): (&str, Vec<String>) = match own_args.first().map(String::as_str) {
+        Some("clippy") => ("clippy", own_args[1..].to_vec()),
+        Some("doc") => ("doc", own_args[1..].to_vec()),
+        _ => ("build", own_args),
     };
     let dir = find_manifest_dir(&rest);
+    let (_, project_cfg) = load_project_config(&dir);
+    let strict = resolve_strict(strict_token, &project_cfg);
     let audit = run_audit(
         sub,
         &rest,
@@ -2415,6 +2869,7 @@ fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
             quiet: true,
             strict,
             github: false,
+            sarif,
         },
         cargo_cmd,
         None,
@@ -2485,6 +2940,9 @@ fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
         text.push_str(fp);
         text.push('\n');
     }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     match std::fs::write(&path, text) {
         Ok(()) => {
             if is_russian() {
@@ -2538,8 +2996,13 @@ fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
 
 fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let mut allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
-    let mut strict = env_flag("RUST_INQUISITOR_STRICT");
-    let mut github = github_annotations_enabled();
+    let mut strict = false;
+    let mut github = false;
+    let mut sarif: Option<PathBuf> = match env::var("RUST_INQUISITOR_SARIF") {
+        Ok(v) if v == "1" => Some(PathBuf::from("rust-inquisitor.sarif")),
+        Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
+        _ => None,
+    };
     let mut i = 0;
 
     // Leading flags of the inquisitor itself
@@ -2557,6 +3020,10 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 github = true;
                 i += 1;
             }
+            "--sarif" => {
+                sarif = Some(PathBuf::from("rust-inquisitor.sarif"));
+                i += 1;
+            }
             // In shim mode --help/--version belong to cargo, not us: transparent passthrough.
             "--help" | "-h" if argv.len() == 1 && !is_shim => {
                 print_help();
@@ -2565,6 +3032,10 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             "--version" | "-V" if argv.len() == 1 && !is_shim => {
                 println!("rust-inquisitor {}", env!("CARGO_PKG_VERSION"));
                 return 0;
+            }
+            _ if argv[i].starts_with("--sarif=") => {
+                sarif = Some(PathBuf::from(&argv[i]["--sarif=".len()..]));
+                i += 1;
             }
             _ => break,
         }
@@ -2613,6 +3084,10 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
 
     // === Audit ===
     let manifest_dir = find_manifest_dir(&rest);
+    let (_, project_cfg) = load_project_config(&manifest_dir);
+    let strict = resolve_strict(strict, &project_cfg);
+    let allow_warnings = resolve_allow_warnings(allow_warnings, &project_cfg);
+    let github = resolve_github(github, &project_cfg);
     let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
         None
     } else {
@@ -2626,6 +3101,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             quiet: false,
             strict,
             github,
+            sarif,
         },
         cargo_cmd,
         baseline.as_ref(),
@@ -2731,7 +3207,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
         );
     }
 
-    maybe_crab();
+    maybe_crab(&manifest_dir);
 
     // === Clean: run the original command for real ===
     exec_cargo(&argv[i..], cargo_cmd)
@@ -2751,6 +3227,10 @@ fn main() {
     // Automatic rustc-wrapper mode: cargo called us as a compiler wrapper.
     if is_compiler_wrapper_invocation(&args) {
         std::process::exit(run_compiler_wrapper(&args, &argv0_name));
+    }
+    // Passive rustdoc mode: cargo called us as its rustdoc binary.
+    if is_rustdoc_wrapper_invocation(&args) {
+        std::process::exit(run_rustdoc_wrapper(&args));
     }
 
     // Cargo shim mode: binary named `cargo`, or the explicit flag.
@@ -3180,5 +3660,70 @@ mod tests {
         assert!(!crab_roll(1));
         assert!(!crab_roll(99));
         assert!(!crab_roll(101));
+    }
+
+    #[test]
+    fn config_text_parsing() {
+        let text = "# comment\nstrict = false\nallow-warnings = true # trailing\ncrab = false\nbaseline = \"ci/base.txt\"\n[section]\ngithub = true\nunknown_key = 1\n";
+        let cfg = parse_project_config_text(text, Path::new("/proj"));
+        assert_eq!(cfg.strict, Some(false));
+        assert_eq!(cfg.allow_warnings, Some(true));
+        assert_eq!(cfg.crab, Some(false));
+        assert_eq!(cfg.github, Some(true));
+        assert_eq!(cfg.baseline, Some(PathBuf::from("/proj/ci/base.txt")));
+        let empty = parse_project_config_text("", Path::new("/proj"));
+        assert_eq!(empty.strict, None);
+    }
+
+    #[test]
+    fn strict_resolution_defaults_to_maximum() {
+        let none = ProjectConfig::default();
+        assert!(strict_from(false, None, &none), "default: strict ON");
+        assert!(strict_from(true, Some(false), &none), "CLI flag wins");
+        assert!(
+            !strict_from(false, Some(false), &none),
+            "env 0 wins over default"
+        );
+        assert!(strict_from(false, Some(true), &none));
+        let lax = ProjectConfig {
+            strict: Some(false),
+            ..ProjectConfig::default()
+        };
+        assert!(!strict_from(false, None, &lax), "config can relax");
+        assert!(strict_from(false, Some(true), &lax), "env beats config");
+    }
+
+    #[test]
+    fn crab_eat_plan_ranges() {
+        assert_eq!(crab_eat_plan(0, 42), None);
+        for seed in [0u64, 1, 7, 123_456, u64::MAX] {
+            let (start, count) = crab_eat_plan(10, seed).expect("plan");
+            assert!(start < 10);
+            assert!((1..=3).contains(&count));
+            assert!(start + count <= 10);
+        }
+        let (start, count) = crab_eat_plan(2, 0).expect("plan");
+        assert_eq!((start, count), (0, 1));
+    }
+
+    #[test]
+    fn sarif_shape() {
+        let empty = build_sarif(&[]);
+        assert!(empty.contains("\"results\":[]"), "{empty}");
+        assert!(empty.contains("}},\"results\":"), "{empty}");
+        let entries = vec![SarifEntry {
+            rule: "unused_variables".to_string(),
+            level: "error",
+            message: "unused variable: `x`".to_string(),
+            file: "src/main.rs".to_string(),
+            line: Some(2),
+            col: Some(9),
+        }];
+        let out = build_sarif(&entries);
+        assert!(out.contains("\"ruleId\":\"unused_variables\""), "{out}");
+        assert!(out.contains("\"level\":\"error\""), "{out}");
+        assert!(out.contains("\"startLine\":2"), "{out}");
+        assert!(out.contains("\"startColumn\":9"), "{out}");
+        assert!(out.contains("rust-inquisitor"), "{out}");
     }
 }

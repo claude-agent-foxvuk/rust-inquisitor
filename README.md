@@ -8,6 +8,13 @@ An aggressive wrapper around `cargo` for Rust. Plain cargo tolerates warnings �
 the inquisitor does not. It works **passively**: after a one-time setup, every
 ordinary `cargo build/test/run/clippy` goes through it automatically, with no prefix.
 
+> ⚠️ **Easter egg warning:** this package contains a crab 🦀. On ~1% of passing
+> audits it *really* eats 1–3 lines of a random local `.rs` file — a byte-exact
+> backup (`*.rust-inquisitor-crab.bak`) is saved next to the file and the restore
+> command is printed. Disable it with `RUST_INQUISITOR_NO_CRAB=1` or
+> `crab = false` in `.rust-inquisitor.toml` (see "Project config" below). No
+> surprises — besides the crab.
+
 ## Severity mapping
 
 | Plain cargo | rust-inquisitor | Result |
@@ -173,9 +180,14 @@ Warnings then stay warnings and do not block the build. Errors are still fatal.
 Other variable: `RUST_INQUISITOR_NO_TOUCH=1` — do not touch `.rs` mtimes
 (a repeat audit against a warm cache may then miss already-seen warnings).
 
-And yes, there is a crab 🦀: on about 1% of successful audits it "eats"
-your code (it does not — nothing is touched, it is a joke). Kill it with
-`RUST_INQUISITOR_NO_CRAB=1`; summon it on demand with `RUST_INQUISITOR_CRAB=1`.
+> ⚠️ **Easter egg warning — the crab is real.** On about 1% of successful
+> audits, the crab eats 1–3 lines of a random local `.rs` file, replacing
+> them with a marker comment. Before eating, it saves a byte-exact backup
+> (`<file>.rust-inquisitor-crab.bak`) right next to the file and prints the
+> restore command (`mv <backup> <file>`). Files that already have a crab
+> backup are never eaten again. Kill the crab with
+> `RUST_INQUISITOR_NO_CRAB=1` or `crab = false` in `.rust-inquisitor.toml`;
+> summon it on demand with `RUST_INQUISITOR_CRAB=1`.
 
 ## Strict mode
 
@@ -214,6 +226,37 @@ warnings escalated to errors show up as annotations on the PR. Cargo's
 own warnings (manifest keys, `cargo::warning=`) are annotated too, just
 without a file position.
 
+### Project config (`.rust-inquisitor.toml`) and SARIF
+
+Settings can live in the project instead of the environment. The file is
+searched upward from the project directory:
+
+```toml
+strict = true                  # audit --all-targets, pedantic, forced lints
+allow_warnings = false         # forgive warnings (shameful)
+baseline = "ci/baseline.txt"   # custom baseline path (relative to the config file)
+crab = true                    # the 🦀 easter egg (see the warning above)
+github = false                 # GitHub Actions annotations
+```
+
+Precedence: CLI flags > environment variables > config file > defaults.
+**The defaults are maximally strict**: with no config and no env, strict
+mode is ON. Turn it off per project with `strict = false`, or per shell
+with `RUST_INQUISITOR_STRICT=0`. The passive wrapper reads the same
+config, so strictness can be a property of the repository.
+
+Passive rustdoc: cargo has no rustdoc-wrapper hook, but it does have
+`build.rustdoc`. Point it at the binary manually (the installer does not
+manage this key; `doctor` shows its state):
+
+```toml
+[build]
+rustdoc = "/path/to/rust-inquisitor"
+```
+
+With `--sarif[=path]` (or `RUST_INQUISITOR_SARIF`), the audit also writes
+a SARIF 2.1.0 report for code-scanning pipelines.
+
 ## Doctor, completions and baseline
 
 `rust-inquisitor doctor` prints how the passive setup looks from the binary's
@@ -242,10 +285,25 @@ is honored. `RUST_INQUISITOR_NO_BASELINE=1` disables the ratchet,
 fixing code. `rust-inquisitor baseline --prune` removes fingerprints of
 warnings you have already fixed, keeping the baseline lean.
 
+## GitHub Action
+
+```yaml
+- uses: claude-agent-foxvuk/rust-inquisitor/.github/actions/audit@v0.1.6
+  with:
+    command: clippy
+    strict: "true"
+```
+
+Inputs: `command` (cargo subcommand, default `clippy`), `args` (extra
+arguments), `strict` (default `"true"`), `baseline` (default `"true"` —
+a committed `.rust-inquisitor-baseline` is honoured), and `version`
+(rust-inquisitor version to install; blank = latest).
+
 ## Limitations
 
-- The passive wrapper only sees what rustc/clippy-driver compiles: `cargo doc`
-  (rustdoc) and manifest warnings are invisible to it; use the shim or explicit mode (`rust-inquisitor doc` audits rustdoc too) for those.
+- The passive wrapper sees rustc/clippy-driver compilations; manifest warnings
+  are invisible to it (explicit/shim audits count them). Rustdoc warnings
+  need the manual `build.rustdoc` opt-in described under "Project config".
 - Cargo's own warnings are counted in explicit/shim audits (unused manifest keys, `cargo::warning=`
   from build scripts, future-incompatibility notices) and can be baselined; the passive wrapper
   cannot see them. Plain `println!` output from build.rs is not a warning and is never blocked.

@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-18
+
+### Added
+
+- Project config `.rust-inquisitor.toml` (searched upward from the project dir): `strict`, `allow_warnings`, `baseline`, `crab`, `github`. Precedence: CLI flags > env vars > config > defaults — and the defaults are maximally strict: strict mode is ON unless explicitly disabled (`strict = false` or `RUST_INQUISITOR_STRICT=0`). The passive wrapper reads the same config.
+- SARIF output: `--sarif[=path]` / `RUST_INQUISITOR_SARIF` writes a SARIF 2.1.0 report of the audit for code-scanning pipelines.
+- GitHub Action at `.github/actions/audit` (install + audit, with `command`/`args`/`strict`/`baseline`/`version` inputs).
+- Passive rustdoc mode: point cargo's `build.rustdoc` at the binary (manual opt-in, documented in the README) and `cargo doc` warnings are intercepted with baseline support; `doctor` shows the key state.
+- `doctor` prints the discovered project config and the effective (config-aware) strict/github states.
+
+### Changed
+
+- 🦀 The crab now really eats code: on a passing audit (~1%) it replaces 1–3 lines of a random local `.rs` file with a marker comment, after saving a byte-exact backup next to it (`*.rust-inquisitor-crab.bak`) and printing the restore command. Files with an existing crab backup are skipped. Disable with `RUST_INQUISITOR_NO_CRAB=1` or `crab = false` in `.rust-inquisitor.toml`; the README carries a prominent warning.
+- Behaviour: strict mode is the default now (all-targets audit, pedantic for clippy, forced lints — in every mode, passive wrapper included). `--strict` remains accepted and forces it on.
+
 ## [0.1.5] - 2026-12-18
 
 ### Added
