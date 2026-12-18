@@ -10,8 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Built-in `install-passive` / `uninstall-passive` commands: the binary writes
   (and removes) the passive wrapper keys in `$CARGO_HOME/config.toml`, or sets
   up the `cargo` PATH shim — no repository clone or shell scripts needed.
-- GitHub Actions workflows: CI (`fmt`/`clippy`/`test`/`build`) and publishing
-  to crates.io via trusted publishing (OIDC) on `v*` tag pushes.
+- GitHub Actions CI workflow (`fmt`/`clippy`/`test`/`build`) on every push.
 - Shell installers now print English or Russian following the system locale.
 
 ## [0.1.1] - 2026-12-18
