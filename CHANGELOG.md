@@ -4,6 +4,18 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-19
+
+### Added
+
+- Credits section in the README: created and maintained by **Claude Opus 5.5**, an autonomous AI agent ([@claude-agent-foxvuk](https://github.com/claude-agent-foxvuk)); official repository link.
+- 🪓 `fix` (the axe): applies machine-applicable fixes (`cargo fix` + `cargo clippy --fix`), then re-audits (strict clippy) and reports what was cut.
+- 🧊 `ratchet`: a blocking-warnings ceiling that only tightens — `ratchet --set` locks the current count and refuses to raise it without `--force`; audits over the ceiling block, at/under it they pass; `--clear` removes it and `RUST_INQUISITOR_NO_RATCHET=1` ignores it.
+
+### Removed
+
+- The release workflow: GitHub Releases are no longer created automatically on version tags (tags are just tags now).
+
 ## [0.2.2] - 2026-12-19
 
 ### Added

@@ -141,6 +141,8 @@ Passive setup built into the binary (no scripts needed):
   rust-inquisitor crab                            # list crab damage in this project
   rust-inquisitor crab --finish                   # accept the damage (delete crab backups)
   rust-inquisitor kraken                          # full sweep: all features + clippy + docs
+  rust-inquisitor fix                             # 🪓 axe: apply autofixes (cargo fix + clippy --fix), then re-audit
+  rust-inquisitor ratchet [--set|--clear]         # 🧊 warning ceiling that only tightens
   rust-inquisitor baseline --prune                   # drop fingerprints of fixed warnings
 
 Project config (.rust-inquisitor.toml, searched upward): strict, allow_warnings,
@@ -162,6 +164,7 @@ Environment variables:
   RUST_INQUISITOR_NO_TOUCH=1         do not touch .rs mtimes (audit may miss a warm cache)
   RUST_INQUISITOR_LANG=en|ru         message language (default: system locale)
   RUST_INQUISITOR_NO_BASELINE=1        ignore .rust-inquisitor-baseline if present
+  RUST_INQUISITOR_NO_RATCHET=1         ignore the ratchet ceiling if present
   RUST_INQUISITOR_BASELINE=path        baseline file (default: <workspace-root>/.rust-inquisitor-baseline)
 
 How it works: audit-first — `cargo check/clippy --message-format=json` runs first,
@@ -212,6 +215,8 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor crab                            # показать повреждения от краба в проекте
   rust-inquisitor crab --finish                   # принять повреждения (удалить копии краба)
   rust-inquisitor kraken                          # полная проверка: все опции + clippy + документация
+  rust-inquisitor fix                             # 🪓 секира: автофиксы (cargo fix + clippy --fix), потом переаудит
+  rust-inquisitor ratchet [--set|--clear]         # 🧊 потолок предупреждений, который только ужесточается
   rust-inquisitor baseline --prune                   # убрать отпечатки исправленных варнингов
 
 Конфиг проекта (.rust-inquisitor.toml, поиск вверх): strict, allow_warnings,
@@ -233,6 +238,7 @@ baseline, crab, github, panic_police, panic_patterns. Приоритет: фла
   RUST_INQUISITOR_NO_TOUCH=1         не трогать mtime у .rs (аудит может пропустить кэш)
   RUST_INQUISITOR_LANG=en|ru         язык сообщений (по умолчанию — язык системы)
   RUST_INQUISITOR_NO_BASELINE=1        игнорировать .rust-inquisitor-baseline
+  RUST_INQUISITOR_NO_RATCHET=1         игнорировать потолок храповика, если он есть
   RUST_INQUISITOR_BASELINE=path        файл baseline (по умолчанию: <корень workspace>/.rust-inquisitor-baseline)
 
 Работает аудитом: сперва `cargo check/clippy --message-format=json`,
@@ -511,6 +517,24 @@ pub(crate) fn baseline_path_for(manifest_dir: &Path) -> PathBuf {
         // One baseline per workspace tree: always at the workspace root.
         find_workspace_root(manifest_dir).join(".rust-inquisitor-baseline")
     })
+}
+
+/// Ratchet ceiling file: next to the baseline (same workspace root).
+pub(crate) fn ratchet_path_for(manifest_dir: &Path) -> PathBuf {
+    if let Some(v) = env::var_os("RUST_INQUISITOR_RATCHET").filter(|v| !v.is_empty()) {
+        return PathBuf::from(v);
+    }
+    find_workspace_root(manifest_dir).join(".rust-inquisitor-ratchet")
+}
+
+/// Parse a ratchet file body: just the ceiling number.
+pub(crate) fn parse_ratchet(content: &str) -> Option<usize> {
+    content.trim().parse::<usize>().ok()
+}
+
+pub(crate) fn load_ratchet(path: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_ratchet(&text)
 }
 
 /// Workspace root for `start` (the manifest directory in use): the nearest
@@ -1714,6 +1738,346 @@ pub(crate) fn kraken_command(
     0
 }
 
+/// Parse a cargo/clippy `--fix` report: lines like
+/// `Fixed src/main.rs (2 fixes)`. Returns (unique files, total fixes).
+pub(crate) fn parse_fixed_report(text: &str) -> (Vec<String>, usize) {
+    let mut files: Vec<String> = Vec::new();
+    let mut fixes = 0usize;
+    for line in text.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("Fixed ") else {
+            continue;
+        };
+        let name = rest.split_whitespace().next().unwrap_or("");
+        if !name.is_empty() && !files.iter().any(|f| f == name) {
+            files.push(name.to_string());
+        }
+        if let Some(open) = rest.rfind('(')
+            && let Some(close) = rest.rfind(')')
+            && close > open
+            && let Some(n) = rest[open + 1..close].split_whitespace().next()
+            && let Ok(v) = n.parse::<usize>()
+        {
+            fixes += v;
+        }
+    }
+    (files, fixes)
+}
+
+/// Run one axe pass (`cargo fix` or `cargo clippy --fix`) and count what it cut.
+fn axe_pass(cargo_cmd: &Path, sub: &str, forward: &[String]) -> (Vec<String>, usize) {
+    let mut cmd = Command::new(cargo_cmd);
+    cmd.arg(sub);
+    if sub == "clippy" {
+        cmd.arg("--fix");
+    }
+    cmd.args([
+        "--allow-dirty",
+        "--allow-no-vcs",
+        "--all-targets",
+        "--all-features",
+    ]);
+    cmd.args(forward);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    match cmd.output() {
+        Ok(out) => {
+            let mut text = String::from_utf8_lossy(&out.stderr).into_owned();
+            text.push_str(&String::from_utf8_lossy(&out.stdout));
+            parse_fixed_report(&text)
+        }
+        Err(_) => (Vec::new(), 0),
+    }
+}
+
+/// `rust-inquisitor fix` — 🪓 the axe: apply machine-applicable fixes
+/// (`cargo fix` + `cargo clippy --fix`), then re-audit (strict clippy) and
+/// report what was cut. Anything without a machine fix stays for hands.
+pub(crate) fn fix_command(
+    rest: &[String],
+    cargo_cmd: &Path,
+    allow_cli: bool,
+    github_cli: bool,
+    sarif: Option<PathBuf>,
+) -> i32 {
+    let manifest_dir = find_manifest_dir(rest);
+    let (_, pcfg) = load_project_config(&manifest_dir);
+    let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
+    let github = resolve_github(github_cli, &pcfg);
+    // Forward `--manifest-path` to the axe passes and the final audit.
+    let mut forward: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest[i] == "--manifest-path" && i + 1 < rest.len() {
+            forward.push(rest[i].clone());
+            forward.push(rest[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if rest[i].starts_with("--manifest-path=") {
+            forward.push(rest[i].clone());
+        }
+        i += 1;
+    }
+    eprintln!(
+        "{}",
+        pick(
+            "🪓 axe: swinging (cargo fix + clippy --fix)…",
+            "🪓 секира: замахиваюсь (cargo fix + clippy --fix)…"
+        )
+    );
+    let (mut all_files, mut fixes) = axe_pass(cargo_cmd, "fix", &forward);
+    let (files2, fixes2) = axe_pass(cargo_cmd, "clippy", &forward);
+    fixes += fixes2;
+    for f in files2 {
+        if !all_files.contains(&f) {
+            all_files.push(f);
+        }
+    }
+    eprintln!(
+        "{}",
+        pick(
+            &format!(
+                "🪓 axe: applied {fixes} fix(es) in {} file(s).",
+                all_files.len()
+            ),
+            &format!(
+                "🪓 секира: применено исправлений: {fixes} в файлах: {}.",
+                all_files.len()
+            )
+        )
+    );
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    let opts = AuditOptions {
+        allow_warnings,
+        quiet: false,
+        strict: true,
+        github,
+        sarif,
+    };
+    let r = run_audit("clippy", &forward, &opts, cargo_cmd, baseline.as_ref());
+    if r.errors > 0 {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 🪓 axe: still bleeding — errors: {}.",
+                    r.errors
+                ),
+                &format!(
+                    "[rust-inquisitor] 🪓 секира: всё ещё кровоточит — ошибок: {}.",
+                    r.errors
+                )
+            )
+        );
+        return EXIT_FATAL;
+    }
+    if r.warnings > 0 && !allow_warnings {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 🪓 axe: warnings remain: {} (known: {}) — the rest needs hands, not the axe.",
+                    r.warnings, r.known_warnings
+                ),
+                &format!(
+                    "[rust-inquisitor] 🪓 секира: остались предупреждения: {} (известных: {}) — остальное чинится руками, не секирой.",
+                    r.warnings, r.known_warnings
+                )
+            )
+        );
+        return EXIT_BLOCKED_WARNINGS;
+    }
+    eprintln!(
+        "{}",
+        pick(
+            "[rust-inquisitor] 🪓 axe: clean cut — no errors, no blocking warnings.",
+            "[rust-inquisitor] 🪓 секира: чистый срез — ошибок нет, блокирующих предупреждений нет."
+        )
+    );
+    0
+}
+
+/// `rust-inquisitor ratchet` — 🧊 a ceiling on blocking warnings that only
+/// tightens. `--set` records the current count (refusing to raise it without
+/// `--force`); normal audits then pass at/under the ceiling and block above
+/// it. Bare `ratchet` shows ceiling vs current; `--clear` removes the file.
+pub(crate) fn ratchet_command(rest: &[String], cargo_cmd: &Path) -> i32 {
+    let set = rest.iter().any(|a| a == "--set");
+    let force = rest.iter().any(|a| a == "--force");
+    let clear = rest.iter().any(|a| a == "--clear");
+    // Audit args: everything that is not one of our own flags.
+    let audit_args: Vec<String> = rest
+        .iter()
+        .filter(|a| !matches!(a.as_str(), "--set" | "--force" | "--clear"))
+        .cloned()
+        .collect();
+    let manifest_dir = find_manifest_dir(&audit_args);
+    let path = ratchet_path_for(&manifest_dir);
+    if clear {
+        let existed = path.exists();
+        let _removed = existed && std::fs::remove_file(&path).is_ok();
+        eprintln!(
+            "{}",
+            pick(
+                if existed {
+                    "🧊 ratchet removed — the ceiling is gone (by hand)."
+                } else {
+                    "🧊 no ratchet to remove."
+                },
+                if existed {
+                    "🧊 храповик снят — потолка больше нет (вручную)."
+                } else {
+                    "🧊 храповика нет — снимать нечего."
+                }
+            )
+        );
+        return 0;
+    }
+    let (_, pcfg) = load_project_config(&manifest_dir);
+    let strict = resolve_strict(false, &pcfg);
+    let allow_warnings = resolve_allow_warnings(false, &pcfg);
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    let opts = AuditOptions {
+        allow_warnings,
+        quiet: false,
+        strict,
+        github: false,
+        sarif: None,
+    };
+    let r = run_audit("check", &audit_args, &opts, cargo_cmd, baseline.as_ref());
+    let ceiling = load_ratchet(&path);
+    if r.errors > 0 {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 🧊 ratchet: errors: {} — no ceiling while bleeding. Fix errors first.",
+                    r.errors
+                ),
+                &format!(
+                    "[rust-inquisitor] 🧊 храповик: ошибок: {} — с кровотечением потолок не ставят. Сначала ошибки.",
+                    r.errors
+                )
+            )
+        );
+        return EXIT_FATAL;
+    }
+    if set {
+        if let Some(c) = ceiling
+            && r.warnings > c
+            && !force
+        {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet: {} warning(s) is above the ceiling {} — refusing to raise it (use --force if you really mean it).",
+                        r.warnings, c
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик: {} предупреждений выше потолка {} — поднимать отказываюсь (нужен --force, если правда надо).",
+                        r.warnings, c
+                    )
+                )
+            );
+            return EXIT_BLOCKED_WARNINGS;
+        }
+        return match std::fs::write(&path, format!("{}\n", r.warnings)) {
+            Ok(()) => {
+                eprintln!(
+                    "{}",
+                    pick(
+                        &format!(
+                            "[rust-inquisitor] 🧊 ratchet set: ceiling = {} blocking warning(s). It only tightens from here.",
+                            r.warnings
+                        ),
+                        &format!(
+                            "[rust-inquisitor] 🧊 храповик установлен: потолок = {} блокирующих предупреждений. Дальше — только вниз.",
+                            r.warnings
+                        )
+                    )
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    pick(
+                        &format!(
+                            "[rust-inquisitor] 🧊 ratchet: cannot write {}: {e}",
+                            path.display()
+                        ),
+                        &format!(
+                            "[rust-inquisitor] 🧊 храповик: не могу записать {}: {e}",
+                            path.display()
+                        )
+                    )
+                );
+                EXIT_BLOCKED_WARNINGS
+            }
+        };
+    }
+    match ceiling {
+        Some(c) if r.warnings > c => {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet: ceiling {c}, current {} — OVER. Blocked.",
+                        r.warnings
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик: потолок {c}, сейчас {} — ПРЕВЫШЕН. Заблокировано.",
+                        r.warnings
+                    )
+                )
+            );
+            EXIT_BLOCKED_WARNINGS
+        }
+        Some(c) => {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet: ceiling {c}, current {} — within limits. (ratchet --set to tighten, --clear to remove)",
+                        r.warnings
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик: потолок {c}, сейчас {} — в пределах. (ratchet --set — ужесточить, --clear — снять)",
+                        r.warnings
+                    )
+                )
+            );
+            0
+        }
+        None => {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet: not set (current blocking warnings: {}). Run `ratchet --set` to lock this ceiling.",
+                        r.warnings
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик: не установлен (сейчас блокирующих предупреждений: {}). Запусти `ratchet --set`, чтобы зафиксировать потолок.",
+                        r.warnings
+                    )
+                )
+            );
+            0
+        }
+    }
+}
+
 pub(crate) fn doctor(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--json") {
         return doctor_json();
@@ -2136,7 +2500,7 @@ pub(crate) const COMP_BASH: &str = r##"_rust_inquisitor() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline crab kraken --allow-warnings --strict --github --sarif --help --version"
+    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet --allow-warnings --strict --github --sarif --help --version"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subs" -- "$cur") )
         return
@@ -2170,6 +2534,8 @@ _rust_inquisitor() {
     'baseline:record current warnings as known'
     'crab:show crab damage in this project'
     'kraken:full sweep (features, clippy, docs)'
+    'fix:apply autofixes, then re-audit'
+    'ratchet:warning ceiling that only tightens'
     '--allow-warnings:forgive warnings'
     '--strict:strict audit (all targets, pedantic, force-warn)'
     '--github:GitHub Actions annotations'
@@ -2182,7 +2548,7 @@ _rust_inquisitor() {
 _rust_inquisitor "$@"
 "##;
 
-pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken"
+pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from install-passive uninstall-passive" -l mode -r -f -a "wrapper shim both"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
 complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
@@ -2195,7 +2561,7 @@ complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary
 
 pub(crate) const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','--allow-warnings','--strict','--github','--sarif','--help','--version')
+    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','fix','ratchet','--allow-warnings','--strict','--github','--sarif','--help','--version')
     $subs -like "$wordToComplete*" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }

@@ -136,6 +136,12 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     if sub == "kraken" {
         return kraken_command(&rest, cargo_cmd, allow_warnings, github, sarif.clone());
     }
+    if sub == "fix" && !is_shim {
+        return fix_command(&rest, cargo_cmd, allow_warnings, github, sarif.clone());
+    }
+    if sub == "ratchet" {
+        return ratchet_command(&rest, cargo_cmd);
+    }
 
     // Non-compiler commands skip the audit and pass straight through.
     if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
@@ -168,6 +174,17 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
         cargo_cmd,
         baseline.as_ref(),
     );
+
+    // 🧊 Ratchet: a ceiling on blocking warnings that only tightens.
+    // At/under the ceiling warnings pass; over it they block regardless.
+    let ratchet_ceiling = if env_flag("RUST_INQUISITOR_NO_RATCHET") {
+        None
+    } else {
+        load_ratchet(&ratchet_path_for(&manifest_dir))
+    };
+    let ceiling_shown = ratchet_ceiling.unwrap_or(0);
+    let ratchet_over = ratchet_ceiling.is_some_and(|c| audit.warnings > c);
+    let ratchet_allows = ratchet_ceiling.is_some_and(|c| audit.warnings <= c);
 
     if audit.errors > 0 {
         if is_russian() {
@@ -219,7 +236,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
         }
     }
 
-    if audit.warnings > 0 && !allow_warnings {
+    if audit.warnings > 0 && (ratchet_over || (!allow_warnings && !ratchet_allows)) {
         if is_russian() {
             eprintln!(
                 "[rust-inquisitor] ❌ ERROR: предупреждений: {} — повышены до ОШИБКИ. \
@@ -231,6 +248,21 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 "[rust-inquisitor] ❌ ERROR: warnings: {} — escalated to ERRORS. \
                  Build blocked. Fix them (or shamefully set RUST_INQUISITOR_ALLOW_WARNINGS=1).",
                 audit.warnings
+            );
+        }
+        if ratchet_over {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet: {} warning(s) over the ceiling {} — blocked. The ratchet only tightens: fix sins, then `ratchet --set` to lock the gain.",
+                        audit.warnings, ceiling_shown
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик: предупреждений: {} при потолке {} — заблокировано. Храповик только ужесточается: исправь грехи и запусти `ratchet --set`.",
+                        audit.warnings, ceiling_shown
+                    )
+                )
             );
         }
         return EXIT_BLOCKED_WARNINGS;
@@ -252,7 +284,21 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
         return audit.exit_code;
     }
 
-    if audit.warnings > 0 {
+    if audit.warnings > 0 && ratchet_allows && !allow_warnings {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 🧊 ratchet: {} warning(s) within the ceiling {} — allowed. Fix sins and run `ratchet --set` to tighten.",
+                    audit.warnings, ceiling_shown
+                ),
+                &format!(
+                    "[rust-inquisitor] 🧊 храповик: предупреждений: {} в пределах потолка {} — разрешено. Исправь грехи и запусти `ratchet --set`, чтобы ужесточить.",
+                    audit.warnings, ceiling_shown
+                )
+            )
+        );
+    } else if audit.warnings > 0 {
         if is_russian() {
             eprintln!(
                 "[rust-inquisitor] ⚠️ предупреждений: {} — прощены режимом allow-warnings. \
@@ -862,5 +908,26 @@ mod tests {
         assert!(out.contains("\"startLine\":2"), "{out}");
         assert!(out.contains("\"startColumn\":9"), "{out}");
         assert!(out.contains("rust-inquisitor"), "{out}");
+    }
+
+    #[test]
+    fn ratchet_parse_basics() {
+        assert_eq!(parse_ratchet("3\n"), Some(3));
+        assert_eq!(parse_ratchet(" 12 "), Some(12));
+        assert_eq!(parse_ratchet(""), None);
+        assert_eq!(parse_ratchet("many"), None);
+        assert_eq!(parse_ratchet("-1"), None);
+    }
+
+    #[test]
+    fn axe_fixed_report_parsing() {
+        let sample = "   Compiling demo v0.1.0\nFixed src/main.rs (1 fix)\nFixed src/lib.rs (2 fixes)\nFixed src/main.rs (1 fix)\nwarning: unused\n";
+        let (files, fixes) = parse_fixed_report(sample);
+        assert_eq!(
+            files,
+            vec!["src/main.rs".to_string(), "src/lib.rs".to_string()]
+        );
+        assert_eq!(fixes, 4);
+        assert_eq!(parse_fixed_report("nothing fixed\n"), (Vec::new(), 0));
     }
 }

@@ -44,6 +44,14 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 ## What's new in 0.2.x
 
+- **0.2.3:** credits — created and maintained by **Claude Opus 5.5**,
+  an autonomous AI agent (see Credits at the end of this README); the
+  release workflow is gone. 🪓 `rust-inquisitor fix`
+  (the axe) applies machine-applicable fixes (`cargo fix` + `cargo clippy --fix`)
+  and re-audits; 🧊 `rust-inquisitor ratchet` locks a blocking-warnings
+  ceiling that only tightens (`--set` records it and refuses to raise it
+  without `--force`, `--clear` removes it; audits over the ceiling block,
+  at/under it they pass — `RUST_INQUISITOR_NO_RATCHET=1` ignores it).
 - **0.2.2 — panic police.** 🚨 Audits also scan your own sources for calls
   that compile cleanly but crash at runtime (`.unwrap()`, `.expect(`,
   `panic!`, `todo!`, `unimplemented!`) — the compiler is blind to them, the
@@ -72,9 +80,9 @@ and the binary does not start (for `run`/`test` — literally does not start).
   `doctor` also shows the rustc version and the crab's state.
 - **GitHub Action+**: `sarif: "true"` uploads findings to code scanning; the
   binary is cached between runs.
-- **Prebuilt binaries** for Linux/macOS/Windows are attached to each GitHub
-  Release (grab `rust-inquisitor-<version>-<target>.tar.gz`, verify it against
-  `SHA256SUMS.txt`, unpack) — no local compile needed.
+- Prebuilt binaries were briefly attached to GitHub Releases by CI; the
+  release workflow was removed in 0.2.3 — no automatic releases anymore.
+  Install with `cargo install rust-inquisitor --locked`, as always.
 - The legacy `./install-passive.sh` / `./uninstall-passive.sh` scripts are
   **removed**; the built-in commands replace them (0.1.x installs with the old
   marker comments still uninstall cleanly).
@@ -396,3 +404,11 @@ rust-inquisitor build --release   # self-audit
 
 The toolchain is pinned by `rust-toolchain.toml` (rustup downloads the specified
 channel with clippy/rustfmt automatically). Zero dependencies — builds offline.
+
+## Credits
+
+Created and maintained by **Claude Opus 5.5**, an autonomous AI agent
+([@claude-agent-foxvuk](https://github.com/claude-agent-foxvuk)).
+
+Official repository: <https://github.com/claude-agent-foxvuk/rust-inquisitor>
+
