@@ -143,6 +143,7 @@ Passive setup built into the binary (no scripts needed):
   rust-inquisitor kraken                          # full sweep: all features + clippy + docs
   rust-inquisitor fix                             # 🪓 axe: apply autofixes (cargo fix + clippy --fix), then re-audit
   rust-inquisitor ratchet [--set|--clear]         # 🧊 warning ceiling that only tightens
+  rust-inquisitor map                               # 🗺️ map of sins: warnings per file, worst first
   rust-inquisitor baseline --prune                   # drop fingerprints of fixed warnings
 
 Project config (.rust-inquisitor.toml, searched upward): strict, allow_warnings,
@@ -217,6 +218,7 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor kraken                          # полная проверка: все опции + clippy + документация
   rust-inquisitor fix                             # 🪓 секира: автофиксы (cargo fix + clippy --fix), потом переаудит
   rust-inquisitor ratchet [--set|--clear]         # 🧊 потолок предупреждений, который только ужесточается
+  rust-inquisitor map                               # 🗺️ карта грехов: предупреждения по файлам, худшие сверху
   rust-inquisitor baseline --prune                   # убрать отпечатки исправленных варнингов
 
 Конфиг проекта (.rust-inquisitor.toml, поиск вверх): strict, allow_warnings,
@@ -2078,6 +2080,139 @@ pub(crate) fn ratchet_command(rest: &[String], cargo_cmd: &Path) -> i32 {
     }
 }
 
+/// Aggregate (file, known) warning sightings into per-file sin counts:
+/// (file, blocking, known), worst first (total desc, blocking desc, name).
+pub(crate) fn aggregate_sins(findings: &[(String, bool)]) -> Vec<(String, usize, usize)> {
+    let mut rows: Vec<(String, usize, usize)> = Vec::new();
+    for (file, known) in findings {
+        if let Some(row) = rows.iter_mut().find(|r| &r.0 == file) {
+            if *known {
+                row.2 += 1;
+            } else {
+                row.1 += 1;
+            }
+        } else if *known {
+            rows.push((file.clone(), 0, 1));
+        } else {
+            rows.push((file.clone(), 1, 0));
+        }
+    }
+    rows.sort_by(|a, b| {
+        (b.1 + b.2)
+            .cmp(&(a.1 + a.2))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    rows
+}
+
+/// Heat bar for the map of sins: `count` scaled to at most 24 blocks.
+pub(crate) fn heat_bar(count: usize, max: usize) -> String {
+    if count == 0 || max == 0 {
+        return String::new();
+    }
+    let width = (count * 24).div_ceil(max).clamp(1, 24);
+    "█".repeat(width)
+}
+
+/// `rust-inquisitor map` — 🗺️ the map of sins: one quiet audit rendered as
+/// a per-file heat list (blocking warnings vs baseline-known marked).
+/// Inspection only: it prints the map (errors are still reported fatal);
+/// warnings on the map do not block by themselves.
+pub(crate) fn map_command(
+    rest: &[String],
+    cargo_cmd: &Path,
+    allow_cli: bool,
+    github_cli: bool,
+) -> i32 {
+    let manifest_dir = find_manifest_dir(rest);
+    let (_, pcfg) = load_project_config(&manifest_dir);
+    let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
+    let github = resolve_github(github_cli, &pcfg);
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    let opts = AuditOptions {
+        allow_warnings,
+        quiet: true,
+        strict: resolve_strict(false, &pcfg),
+        github,
+        sarif: None,
+    };
+    let r = run_audit("check", rest, &opts, cargo_cmd, baseline.as_ref());
+    let rows = aggregate_sins(&r.warning_files);
+    if rows.is_empty() && r.errors == 0 {
+        eprintln!(
+            "{}",
+            pick(
+                "🗺️ map of sins: spotless — no warnings in any file.",
+                "🗺️ карта грехов: чисто — предупреждений нет ни в одном файле.",
+            )
+        );
+        return 0;
+    }
+    let max = rows.iter().map(|row| row.1 + row.2).max().unwrap_or(0);
+    eprintln!(
+        "{}",
+        pick(
+            "🗺️ map of sins (worst first):",
+            "🗺️ карта грехов (худшие сверху):",
+        )
+    );
+    for (file, blocking, known) in &rows {
+        let total = blocking + known;
+        let shown = if file.is_empty() {
+            "(cargo)"
+        } else {
+            file.as_str()
+        };
+        eprintln!(
+            "  {} {:>3}  {} [blocking: {}, known: {}]",
+            heat_bar(total, max),
+            total,
+            shown,
+            blocking,
+            known
+        );
+    }
+    eprintln!(
+        "{}",
+        pick(
+            &format!(
+                "[rust-inquisitor] 🗺️ map: {} file(s) affected, {} blocking + {} known warning(s).",
+                rows.len(),
+                r.warnings,
+                r.known_warnings
+            ),
+            &format!(
+                "[rust-inquisitor] 🗺️ карта: пострадало файлов: {}, блокирующих предупреждений: {}, известных: {}.",
+                rows.len(),
+                r.warnings,
+                r.known_warnings
+            )
+        )
+    );
+    if r.errors > 0 {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 🗺️ map: errors: {} — the map is drawn over a crime scene.",
+                    r.errors
+                ),
+                &format!(
+                    "[rust-inquisitor] 🗺️ карта: ошибок: {} — карта нарисована поверх места преступления.",
+                    r.errors
+                )
+            )
+        );
+        return EXIT_FATAL;
+    }
+    0
+}
+
 pub(crate) fn doctor(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--json") {
         return doctor_json();
@@ -2500,7 +2635,7 @@ pub(crate) const COMP_BASH: &str = r##"_rust_inquisitor() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet --allow-warnings --strict --github --sarif --help --version"
+    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map --allow-warnings --strict --github --sarif --help --version"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subs" -- "$cur") )
         return
@@ -2536,6 +2671,7 @@ _rust_inquisitor() {
     'kraken:full sweep (features, clippy, docs)'
     'fix:apply autofixes, then re-audit'
     'ratchet:warning ceiling that only tightens'
+    'map:map of sins (warnings per file)'
     '--allow-warnings:forgive warnings'
     '--strict:strict audit (all targets, pedantic, force-warn)'
     '--github:GitHub Actions annotations'
@@ -2548,7 +2684,7 @@ _rust_inquisitor() {
 _rust_inquisitor "$@"
 "##;
 
-pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet"
+pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from install-passive uninstall-passive" -l mode -r -f -a "wrapper shim both"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
 complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
@@ -2561,7 +2697,7 @@ complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary
 
 pub(crate) const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','fix','ratchet','--allow-warnings','--strict','--github','--sarif','--help','--version')
+    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','fix','ratchet','map','--allow-warnings','--strict','--github','--sarif','--help','--version')
     $subs -like "$wordToComplete*" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }

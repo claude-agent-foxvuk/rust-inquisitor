@@ -142,6 +142,9 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     if sub == "ratchet" {
         return ratchet_command(&rest, cargo_cmd);
     }
+    if sub == "map" {
+        return map_command(&rest, cargo_cmd, allow_warnings, github);
+    }
 
     // Non-compiler commands skip the audit and pass straight through.
     if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
@@ -929,5 +932,26 @@ mod tests {
         );
         assert_eq!(fixes, 4);
         assert_eq!(parse_fixed_report("nothing fixed\n"), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn map_aggregation_and_bars() {
+        let f = vec![
+            ("src/b.rs".to_string(), false),
+            ("src/b.rs".to_string(), false),
+            ("src/a.rs".to_string(), true),
+            ("src/b.rs".to_string(), true),
+        ];
+        assert_eq!(
+            aggregate_sins(&f),
+            vec![
+                ("src/b.rs".to_string(), 2, 1),
+                ("src/a.rs".to_string(), 0, 1)
+            ]
+        );
+        assert_eq!(heat_bar(0, 5), "");
+        assert_eq!(heat_bar(5, 5).chars().count(), 24);
+        assert_eq!(heat_bar(1, 5).chars().count(), 5);
+        assert!(heat_bar(1, 100).chars().count() >= 1);
     }
 }

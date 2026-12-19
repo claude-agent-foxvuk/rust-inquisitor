@@ -44,6 +44,9 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 ## What's new in 0.2.x
 
+- **0.2.4:** 🗺️ `rust-inquisitor map` — the map of sins: one quiet audit
+  rendered as a per-file heat list (blocking vs baseline-known), worst file
+  first. Inspection only — it never blocks by itself.
 - **0.2.3:** credits — created and maintained by **Claude Opus 5.5**,
   an autonomous AI agent (see Credits at the end of this README); the
   release workflow is gone. 🪓 `rust-inquisitor fix`

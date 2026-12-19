@@ -856,6 +856,8 @@ pub(crate) struct AuditResult {
     pub(crate) exit_code: i32,
     /// Fingerprints of all warnings seen (for `baseline` generation).
     pub(crate) fingerprints: Vec<String>,
+    /// (file, known) for every warning seen (the map of sins aggregates these).
+    pub(crate) warning_files: Vec<(String, bool)>,
 }
 
 /// Panic-police default hunted patterns: (substring, diagnostic code).
@@ -1140,6 +1142,7 @@ pub(crate) fn run_audit(
                 errors: 0,
                 exit_code: EXIT_FATAL,
                 fingerprints: Vec::new(),
+                warning_files: Vec::new(),
             };
         }
     };
@@ -1153,6 +1156,7 @@ pub(crate) fn run_audit(
                 errors: 0,
                 exit_code: EXIT_FATAL,
                 fingerprints: Vec::new(),
+                warning_files: Vec::new(),
             };
         }
     };
@@ -1168,6 +1172,7 @@ pub(crate) fn run_audit(
     let mut known_warnings = 0usize;
     let mut errors = 0usize;
     let mut fingerprints: Vec<String> = Vec::new();
+    let mut warning_files: Vec<(String, bool)> = Vec::new();
     let mut seen_fingerprints: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Diagnostics are buffered: stderr ("Checking…") is printed first, like cargo.
@@ -1196,11 +1201,12 @@ pub(crate) fn run_audit(
             }
             let mut known = false;
             let mut fp = String::new();
+            let file_name = json_string_field(&line, "file_name").unwrap_or_default();
             if is_warning {
                 fp = diagnostic_fingerprint(
                     "warning",
                     &diagnostic_code(&line),
-                    &json_string_field(&line, "file_name").unwrap_or_default(),
+                    &file_name,
                     &json_string_field_last(&line, "message").unwrap_or_default(),
                 );
                 known = baseline.is_some_and(|set| set.contains(&fp));
@@ -1271,6 +1277,7 @@ pub(crate) fn run_audit(
                     } else {
                         warnings += 1;
                     }
+                    warning_files.push((file_name, known));
                     seen_fingerprints.insert(fp.clone());
                     fingerprints.push(fp);
                 } else {
@@ -1289,6 +1296,7 @@ pub(crate) fn run_audit(
                 errors: errors + 1,
                 exit_code: EXIT_FATAL,
                 fingerprints,
+                warning_files,
             };
         }
     };
@@ -1312,6 +1320,7 @@ pub(crate) fn run_audit(
                     warnings += 1;
                 }
                 fingerprints.push(fp);
+                warning_files.push((String::new(), known));
                 if opts.github {
                     let severity = if effective_allow { "warning" } else { "error" };
                     annotations.push(github_annotation(severity, "", None, None, &cmsg));
@@ -1369,6 +1378,7 @@ pub(crate) fn run_audit(
                     warnings += 1;
                 }
                 fingerprints.push(fp);
+                warning_files.push((finding.file_rel.clone(), known));
                 if !opts.quiet {
                     if opts.github {
                         let severity = if known || opts.allow_warnings {
@@ -1433,6 +1443,7 @@ pub(crate) fn run_audit(
         errors,
         exit_code: status.code().unwrap_or(EXIT_FATAL),
         fingerprints,
+        warning_files,
     }
 }
 
