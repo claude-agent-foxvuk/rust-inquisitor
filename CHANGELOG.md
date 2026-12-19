@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-19
+
+### Added
+
+- 🚨 Panic police: audits now also scan the package's own sources (`src/`, `tests/`, `examples/`, `benches/`; `#[cfg(test)]` regions and comment-only lines skipped) for calls that compile cleanly but crash the programme at runtime — `.unwrap()`, `.expect(`, `panic!`, `todo!`, `unimplemented!`. The compiler is blind to these; the inquisitor is not. Findings are judged exactly like compiler warnings: escalated, counted, baseline-able (recorded by `baseline` too), GitHub-annotated and SARIF-exported. Disable with `RUST_INQUISITOR_NO_PANIC_POLICE=1` or `panic_police = false` in `.rust-inquisitor.toml`; the hunted substrings are replaceable via `panic_patterns = ".unwrap(),dbg!("`. `doctor` shows the effective state. Known limitation: only the audited package's own trees are scanned (not other workspace members when run from a virtual root, not dependencies).
+- 🦀 `rust-inquisitor crab` lists the crab's damage in the project (eaten files and their byte-exact backups, each with its restore `mv` command); `crab --finish` accepts the damage by deleting the backups. There is deliberately no bulk-restore — files come back one manual `mv` at a time, as always.
+- 🐙 `rust-inquisitor kraken`: a pre-flight full sweep in one command — check with `--all-features --all-targets`, strict clippy, and `cargo doc --no-deps` — aggregated into a single verdict (findings deduplicated across phases). Kraken only inspects: it never runs your command, never bites (no crab) and writes no baseline.
+
 ## [0.2.1] - 2026-12-18
 
 ### Added

@@ -138,10 +138,13 @@ Passive setup built into the binary (no scripts needed):
   rust-inquisitor doctor                        # diagnose the passive setup
   rust-inquisitor completions bash|zsh|fish|powershell   # print shell completions
   rust-inquisitor baseline                        # record current warnings as known
+  rust-inquisitor crab                            # list crab damage in this project
+  rust-inquisitor crab --finish                   # accept the damage (delete crab backups)
+  rust-inquisitor kraken                          # full sweep: all features + clippy + docs
   rust-inquisitor baseline --prune                   # drop fingerprints of fixed warnings
 
 Project config (.rust-inquisitor.toml, searched upward): strict, allow_warnings,
-baseline, crab, github. Precedence: flags > env > config > defaults.
+baseline, crab, github, panic_police, panic_patterns. Precedence: flags > env > config > defaults.
 Defaults are maximally strict: strict mode is ON unless you turn it off.
 
 Exit codes:
@@ -155,6 +158,7 @@ Environment variables:
   RUST_INQUISITOR_GITHUB=1           GitHub Actions annotations (auto-detects GITHUB_ACTIONS=true)
   RUST_INQUISITOR_SARIF=path         write SARIF report ("1" = rust-inquisitor.sarif)
   RUST_INQUISITOR_NO_CRAB=1          disable the crab 🦀
+  RUST_INQUISITOR_NO_PANIC_POLICE=1  disable the panic police 🚨
   RUST_INQUISITOR_NO_TOUCH=1         do not touch .rs mtimes (audit may miss a warm cache)
   RUST_INQUISITOR_LANG=en|ru         message language (default: system locale)
   RUST_INQUISITOR_NO_BASELINE=1        ignore .rust-inquisitor-baseline if present
@@ -205,10 +209,13 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor doctor                        # диагностика пассивной установки
   rust-inquisitor completions bash|zsh|fish|powershell   # автодополнение шелла
   rust-inquisitor baseline                        # записать текущие варнинги как известные
+  rust-inquisitor crab                            # показать повреждения от краба в проекте
+  rust-inquisitor crab --finish                   # принять повреждения (удалить копии краба)
+  rust-inquisitor kraken                          # полная проверка: все опции + clippy + документация
   rust-inquisitor baseline --prune                   # убрать отпечатки исправленных варнингов
 
 Конфиг проекта (.rust-inquisitor.toml, поиск вверх): strict, allow_warnings,
-baseline, crab, github. Приоритет: флаги > env > конфиг > дефолты.
+baseline, crab, github, panic_police, panic_patterns. Приоритет: флаги > env > конфиг > дефолты.
 Дефолты максимально строгие: strict включён, пока явно не выключишь.
 
 Коды выхода:
@@ -222,6 +229,7 @@ baseline, crab, github. Приоритет: флаги > env > конфиг > д
   RUST_INQUISITOR_GITHUB=1           аннотации GitHub Actions (авто-детект GITHUB_ACTIONS=true)
   RUST_INQUISITOR_SARIF=path         писать SARIF отчёт ("1" = rust-inquisitor.sarif)
   RUST_INQUISITOR_NO_CRAB=1          отключить краба 🦀
+  RUST_INQUISITOR_NO_PANIC_POLICE=1  отключить полицию паники 🚨
   RUST_INQUISITOR_NO_TOUCH=1         не трогать mtime у .rs (аудит может пропустить кэш)
   RUST_INQUISITOR_LANG=en|ru         язык сообщений (по умолчанию — язык системы)
   RUST_INQUISITOR_NO_BASELINE=1        игнорировать .rust-inquisitor-baseline
@@ -359,6 +367,8 @@ pub(crate) struct ProjectConfig {
     pub(crate) baseline: Option<PathBuf>,
     pub(crate) crab: Option<bool>,
     pub(crate) github: Option<bool>,
+    pub(crate) panic_police: Option<bool>,
+    pub(crate) panic_patterns: Option<Vec<String>>,
 }
 
 pub(crate) fn parse_config_bool(value: &str) -> Option<bool> {
@@ -420,6 +430,17 @@ pub(crate) fn parse_project_config_text(text: &str, base_dir: &Path) -> ProjectC
             }
             "crab" => cfg.crab = parse_config_bool(value),
             "github" => cfg.github = parse_config_bool(value),
+            "panic_police" | "panic-police" => cfg.panic_police = parse_config_bool(value),
+            "panic_patterns" | "panic-patterns" => {
+                cfg.panic_patterns = Some(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                );
+            }
             "baseline" if !value.is_empty() => {
                 let p = PathBuf::from(value);
                 cfg.baseline = Some(if p.is_absolute() { p } else { base_dir.join(p) });
@@ -1419,6 +1440,280 @@ pub(crate) fn find_on_path(exe: &str) -> Option<PathBuf> {
         .find(|c| c.is_file())
 }
 
+/// Original path a crab backup belongs to: strip the backup suffix.
+pub(crate) fn crab_original_path(bak: &Path) -> PathBuf {
+    let name = bak
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let orig = name
+        .strip_suffix(".rust-inquisitor-crab.bak")
+        .unwrap_or(&name);
+    bak.with_file_name(orig)
+}
+
+/// Recursively collect crab backups under `dir`, skipping target/ and .git/.
+pub(crate) fn collect_crab_backups(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name != "target" && name != ".git" {
+                collect_crab_backups(&path, out);
+            }
+        } else if path
+            .file_name()
+            .map(|n| n.to_string_lossy().ends_with(".rust-inquisitor-crab.bak"))
+            .unwrap_or(false)
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// `rust-inquisitor crab [--finish]` — show the crab's damage in this
+/// project (eaten files and their byte-exact backups). Restoring is
+/// deliberately manual, one `mv` at a time (the commands are printed);
+/// `--finish` accepts the damage by deleting the backups for good.
+pub(crate) fn crab_command(args: &[String]) -> i32 {
+    if args.iter().any(|a| a != "--finish") {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] usage: rust-inquisitor crab [--finish]",
+                "[rust-inquisitor] использование: rust-inquisitor crab [--finish]"
+            )
+        );
+        return EXIT_BLOCKED_WARNINGS;
+    }
+    let finish = args.iter().any(|a| a == "--finish");
+    let manifest_dir = find_manifest_dir(&[]);
+    let mut baks: Vec<PathBuf> = Vec::new();
+    collect_crab_backups(&manifest_dir, &mut baks);
+    baks.sort();
+    let rel = |p: &Path| {
+        p.strip_prefix(&manifest_dir)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    };
+    if baks.is_empty() {
+        println!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 🦀 no crab damage found in this project — the crab is hungry.",
+                "[rust-inquisitor] 🦀 повреждений от краба не нашлось — краб голоден."
+            )
+        );
+        return 0;
+    }
+    if finish {
+        let mut done = 0usize;
+        for bak in &baks {
+            if std::fs::remove_file(bak).is_ok() {
+                done += 1;
+                println!(
+                    "{}",
+                    pick(
+                        &format!("🦀 finished off: {}", rel(bak)),
+                        &format!("🦀 добито: {}", rel(bak))
+                    )
+                );
+            }
+        }
+        println!(
+            "{}",
+            pick(
+                &format!(
+                    "🦀 done: {done} backup(s) deleted — the damage stays. The crab salutes you."
+                ),
+                &format!("🦀 готово: удалено копий: {done} — повреждения остаются. Краб салютует.")
+            )
+        );
+        return 0;
+    }
+    for bak in &baks {
+        let orig = crab_original_path(bak);
+        println!(
+            "{}",
+            pick(
+                &format!(
+                    "🦀 {} (backup: {}) — restore: mv {} {}",
+                    rel(&orig),
+                    rel(bak),
+                    bak.display(),
+                    orig.display()
+                ),
+                &format!(
+                    "🦀 {} (копия: {}) — вернуть: mv {} {}",
+                    rel(&orig),
+                    rel(bak),
+                    bak.display(),
+                    orig.display()
+                )
+            )
+        );
+    }
+    println!(
+        "{}",
+        pick(
+            &format!(
+                "🦀 {} damaged file(s). Restore each by hand, or accept the damage: rust-inquisitor crab --finish",
+                baks.len()
+            ),
+            &format!(
+                "🦀 повреждённых файлов: {}. Верни каждый вручную или прими повреждения: rust-inquisitor crab --finish",
+                baks.len()
+            )
+        )
+    );
+    0
+}
+
+/// `rust-inquisitor kraken` — pre-flight full sweep: all-features/
+/// all-targets check, strict clippy and docs, aggregated into one verdict.
+/// Kraken only inspects: it never runs the user's command, never bites
+/// (no crab) and writes no baseline. Findings from every phase are
+/// deduplicated by fingerprint before counting.
+pub(crate) fn kraken_command(
+    rest: &[String],
+    cargo_cmd: &Path,
+    allow_cli: bool,
+    github_cli: bool,
+    sarif: Option<PathBuf>,
+) -> i32 {
+    let manifest_dir = find_manifest_dir(rest);
+    let (_, pcfg) = load_project_config(&manifest_dir);
+    let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
+    let github = resolve_github(github_cli, &pcfg);
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    // Forward `--manifest-path` to every phase (the manifest directory is
+    // re-derived from each phase's own args inside run_audit).
+    let mut forward: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest[i] == "--manifest-path" && i + 1 < rest.len() {
+            forward.push(rest[i].clone());
+            forward.push(rest[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if rest[i].starts_with("--manifest-path=") {
+            forward.push(rest[i].clone());
+        }
+        i += 1;
+    }
+    let mut phases: Vec<(&str, Vec<String>)> = vec![
+        ("check", vec!["--all-features".to_string()]),
+        ("clippy", Vec::new()),
+        ("doc", vec!["--no-deps".to_string()]),
+    ];
+    for (_, phase_rest) in &mut phases {
+        phase_rest.extend(forward.iter().cloned());
+    }
+    let mut total_errors = 0usize;
+    let mut all_fps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (idx, (sub, phase_rest)) in phases.iter().enumerate() {
+        let phase_opts = AuditOptions {
+            allow_warnings,
+            quiet: false,
+            strict: true,
+            github,
+            sarif: if idx == 0 { sarif.clone() } else { None },
+        };
+        let (label_en, label_ru) = match *sub {
+            "check" => (
+                "check (all features, all targets)",
+                "check (все опции, все цели)",
+            ),
+            "clippy" => ("clippy (strict)", "clippy (строгий)"),
+            _ => ("doc (no deps)", "doc (без зависимостей)"),
+        };
+        eprintln!(
+            "{}",
+            pick(
+                &format!("🐙 kraken {}/3: {} — running…", idx + 1, label_en),
+                &format!("🐙 кракен {}/3: {} — запускаю…", idx + 1, label_ru)
+            )
+        );
+        let r = run_audit(sub, phase_rest, &phase_opts, cargo_cmd, baseline.as_ref());
+        total_errors += r.errors;
+        all_fps.extend(r.fingerprints);
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "   -> errors: {}, warnings: {}, known: {}",
+                    r.errors, r.warnings, r.known_warnings
+                ),
+                &format!(
+                    "   -> ошибок: {}, предупреждений: {}, известных: {}",
+                    r.errors, r.warnings, r.known_warnings
+                )
+            )
+        );
+    }
+    let known = all_fps
+        .iter()
+        .filter(|fp| {
+            baseline
+                .as_ref()
+                .is_some_and(|set| set.contains(fp.as_str()))
+        })
+        .count();
+    let blocking = all_fps.len() - known;
+    if total_errors > 0 {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 🐙 kraken: errors found ({total_errors} phase hit(s)) — the beast is displeased. Build blocked."
+                ),
+                &format!(
+                    "[rust-inquisitor] 🐙 кракен: найдены ошибки (задетых фаз: {total_errors}) — зверь недоволен. Сборка заблокирована."
+                )
+            )
+        );
+        return EXIT_FATAL;
+    }
+    if blocking > 0 && !allow_warnings {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 🐙 kraken: warnings: {blocking} (known: {known}) — blocked."
+                ),
+                &format!(
+                    "[rust-inquisitor] 🐙 кракен: предупреждений: {blocking} (известных: {known}) — заблокировано."
+                )
+            )
+        );
+        return EXIT_BLOCKED_WARNINGS;
+    }
+    eprintln!(
+        "{}",
+        pick(
+            &format!(
+                "[rust-inquisitor] 🐙 kraken: all clear (known warnings: {known}) — the beast nods approvingly."
+            ),
+            &format!(
+                "[rust-inquisitor] 🐙 кракен: чисто (известных предупреждений: {known}) — зверь одобрительно кивает."
+            )
+        )
+    );
+    0
+}
+
 pub(crate) fn doctor(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--json") {
         return doctor_json();
@@ -1610,21 +1905,29 @@ pub(crate) fn doctor(args: &[String]) -> i32 {
     };
     if is_russian() {
         println!(
-            "окружение: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}",
+            "окружение: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}, panic-police={}",
             yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
             yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
             yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
             yes_no(resolve_strict(false, &project_cfg)),
-            yes_no(resolve_github(false, &project_cfg))
+            yes_no(resolve_github(false, &project_cfg)),
+            yes_no(
+                !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE")
+                    && project_cfg.panic_police.unwrap_or(true)
+            )
         );
     } else {
         println!(
-            "environment: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}",
+            "environment: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}, panic-police={}",
             yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
             yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
             yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
             yes_no(resolve_strict(false, &project_cfg)),
-            yes_no(resolve_github(false, &project_cfg))
+            yes_no(resolve_github(false, &project_cfg)),
+            yes_no(
+                !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE")
+                    && project_cfg.panic_police.unwrap_or(true)
+            )
         );
     }
 
@@ -1817,9 +2120,12 @@ pub(crate) fn doctor_json() -> i32 {
     out.push_str(&format!(
         ",\"shim\":{{\"present\":{shim_present},\"dir\":{shim_dir_json}}}"
     ));
+    let panic_police_on =
+        !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE") && project_cfg.panic_police.unwrap_or(true);
     out.push_str(&format!(
-        ",\"strict\":{},\"github\":{},\"status\":\"{status}\"}}",
+        ",\"strict\":{},\"panic_police\":{},\"github\":{},\"status\":\"{status}\"}}",
         resolve_strict(false, &project_cfg),
+        panic_police_on,
         resolve_github(false, &project_cfg)
     ));
     println!("{out}");
@@ -1830,7 +2136,7 @@ pub(crate) const COMP_BASH: &str = r##"_rust_inquisitor() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline --allow-warnings --strict --github --sarif --help --version"
+    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline crab kraken --allow-warnings --strict --github --sarif --help --version"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subs" -- "$cur") )
         return
@@ -1862,6 +2168,8 @@ _rust_inquisitor() {
     'doctor:diagnose the passive setup'
     'completions:print shell completions'
     'baseline:record current warnings as known'
+    'crab:show crab damage in this project'
+    'kraken:full sweep (features, clippy, docs)'
     '--allow-warnings:forgive warnings'
     '--strict:strict audit (all targets, pedantic, force-warn)'
     '--github:GitHub Actions annotations'
@@ -1874,7 +2182,7 @@ _rust_inquisitor() {
 _rust_inquisitor "$@"
 "##;
 
-pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline"
+pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from install-passive uninstall-passive" -l mode -r -f -a "wrapper shim both"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
 complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
@@ -1887,7 +2195,7 @@ complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary
 
 pub(crate) const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','--allow-warnings','--strict','--github','--sarif','--help','--version')
+    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','--allow-warnings','--strict','--github','--sarif','--help','--version')
     $subs -like "$wordToComplete*" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }

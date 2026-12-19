@@ -130,6 +130,12 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     if sub == "baseline" {
         return baseline_command(&rest, cargo_cmd);
     }
+    if sub == "crab" {
+        return crab_command(&rest);
+    }
+    if sub == "kraken" {
+        return kraken_command(&rest, cargo_cmd, allow_warnings, github, sarif.clone());
+    }
 
     // Non-compiler commands skip the audit and pass straight through.
     if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
@@ -668,6 +674,33 @@ mod tests {
                 "non-strict {sub}: {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn crab_original_path_strips_suffix() {
+        let p = crab_original_path(Path::new("/x/src/lib.rs.rust-inquisitor-crab.bak"));
+        assert_eq!(p, Path::new("/x/src/lib.rs"));
+    }
+
+    #[test]
+    fn panic_findings_in_line_basics() {
+        let pats: Vec<(String, String)> = vec![
+            (
+                concat!(".unwrap", "()").to_string(),
+                "panic-unwrap".to_string(),
+            ),
+            (
+                concat!("panic", "!(").to_string(),
+                "panic-macro".to_string(),
+            ),
+        ];
+        let hits = panic_findings_in_line("    let x = foo.unwrap();", &pats);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "panic-unwrap");
+        assert_eq!(hits[0].2, 16);
+        assert!(panic_findings_in_line("// foo.unwrap() in a comment", &pats).is_empty());
+        assert!(panic_findings_in_line("let y = foo.unwrap_or_default();", &pats).is_empty());
+        assert_eq!(panic_findings_in_line("panic!(\"boom\")", &pats).len(), 1);
     }
 
     #[test]

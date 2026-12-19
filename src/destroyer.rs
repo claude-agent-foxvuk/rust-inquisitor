@@ -858,6 +858,144 @@ pub(crate) struct AuditResult {
     pub(crate) fingerprints: Vec<String>,
 }
 
+/// Panic-police default hunted patterns: (substring, diagnostic code).
+/// These compile perfectly and crash the programme at runtime instead —
+/// the compiler never warns about them. Needles arebuilt with concat! so
+/// this very table does not flag itself during a self-audit.
+pub(crate) const PANIC_PATTERNS_DEFAULT: [(&str, &str); 5] = [
+    (concat!(".unwrap", "()"), "panic-unwrap"),
+    (concat!(".expect", "("), "panic-expect"),
+    (concat!("panic", "!"), "panic-macro"),
+    (concat!("todo", "!("), "panic-todo"),
+    (concat!("unimplemented", "!("), "panic-unimplemented"),
+];
+
+/// Resolve the effective pattern list: project-configured needles
+/// (`panic_patterns`) replace the defaults wholesale.
+pub(crate) fn panic_patterns_resolved(cfg: &ProjectConfig) -> Vec<(String, String)> {
+    match &cfg.panic_patterns {
+        Some(list) => list
+            .iter()
+            .map(|p| (p.clone(), "panic-custom".to_string()))
+            .collect(),
+        None => PANIC_PATTERNS_DEFAULT
+            .iter()
+            .map(|(n, c)| (n.to_string(), c.to_string()))
+            .collect(),
+    }
+}
+
+/// One source line → the panicking needles it contains: (needle, code,
+/// 1-based column). Comment-only lines are ignored.
+pub(crate) fn panic_findings_in_line(
+    line: &str,
+    patterns: &[(String, String)],
+) -> Vec<(String, String, u32)> {
+    if line.trim_start().starts_with("//") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (needle, code) in patterns {
+        if needle.is_empty() {
+            continue;
+        }
+        if let Some(idx) = line.find(needle.as_str()) {
+            let col = line[..idx].chars().count() as u32 + 1;
+            out.push((needle.clone(), code.clone(), col));
+        }
+    }
+    out
+}
+
+pub(crate) struct PanicFinding {
+    pub(crate) code: String,
+    pub(crate) file_rel: String,
+    pub(crate) line_no: u32,
+    pub(crate) col: u32,
+    pub(crate) message: String,
+}
+
+/// Scan the package's own sources (src/, tests/, examples/, benches/) for
+/// panicking calls. `#[cfg(test)]` regions are skipped (test code unwraps
+/// legitimately) — tracked by naive brace counting, a heuristic: braces
+/// inside strings/comments can throw it off. Line numbers are recorded for
+/// display only; baseline fingerprints ignore them, like compiler
+/// diagnostics.
+pub(crate) fn scan_panic_patterns(
+    manifest_dir: &Path,
+    patterns: &[(String, String)],
+) -> Vec<PanicFinding> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for sub in ["src", "tests", "examples", "benches"] {
+        collect_rs_files(&manifest_dir.join(sub), &mut files);
+    }
+    files.sort();
+    files.dedup();
+    let mut findings = Vec::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(manifest_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut in_test_region = false;
+        let mut pending_cfg_test = false;
+        let mut test_depth: i32 = 0;
+        for (i, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if in_test_region {
+                test_depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                if test_depth <= 0 {
+                    in_test_region = false;
+                }
+                continue;
+            }
+            if pending_cfg_test {
+                if trimmed.contains('{') {
+                    in_test_region = true;
+                    test_depth =
+                        line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                    pending_cfg_test = false;
+                    if test_depth <= 0 {
+                        in_test_region = false;
+                    }
+                    continue;
+                }
+                if trimmed.ends_with(';') {
+                    // A cfg(test) item without a body (const/static): done.
+                    pending_cfg_test = false;
+                }
+                continue;
+            }
+            if trimmed == "#[cfg(test)]" {
+                pending_cfg_test = true;
+                continue;
+            }
+            for (needle, code, col) in panic_findings_in_line(line, patterns) {
+                findings.push(PanicFinding {
+                    code,
+                    file_rel: rel.clone(),
+                    line_no: i as u32 + 1,
+                    col,
+                    message: pick(
+                        &format!(
+                            "panicking call `{needle}` — the programme may crash here at runtime"
+                        ),
+                        &format!(
+                            "паникующий вызов `{needle}` — программа может упасть здесь во время работы"
+                        ),
+                    )
+                    .to_string(),
+                });
+            }
+        }
+    }
+    findings
+}
+
 /// Touch (mtime only, no content change) every .rs under the manifest dir
 /// (target/ and .git skipped) — otherwise cargo may return a cached Fresh
 /// result and hide warnings on a repeat audit. The whole tree matters for
@@ -1006,8 +1144,19 @@ pub(crate) fn run_audit(
         }
     };
 
+    let mut stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => {
+            return AuditResult {
+                warnings: 0,
+                known_warnings: 0,
+                errors: 0,
+                exit_code: EXIT_FATAL,
+                fingerprints: Vec::new(),
+            };
+        }
+    };
     let stderr_handle = {
-        let mut stderr = child.stderr.take().expect("stderr piped");
         thread::spawn(move || {
             let mut buf = String::new();
             let _ = stderr.read_to_string(&mut buf);
@@ -1131,7 +1280,18 @@ pub(crate) fn run_audit(
         }
     }
 
-    let status = child.wait().expect("wait cargo audit");
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(_) => {
+            return AuditResult {
+                warnings,
+                known_warnings,
+                errors: errors + 1,
+                exit_code: EXIT_FATAL,
+                fingerprints,
+            };
+        }
+    };
     let stderr_text = stderr_handle.join().unwrap_or_default();
     // Cargo's own stderr lines are escalated too. Its warnings (unused
     // manifest keys, `cargo::warning=` from build scripts, future-incompat
@@ -1179,6 +1339,71 @@ pub(crate) fn run_audit(
         if opts.github {
             for a in &annotations {
                 eprint!("{a}");
+            }
+        }
+    }
+
+    // Panic police: judge source-scan findings exactly like compiler
+    // warnings — same counters, baseline fingerprints, annotations, SARIF.
+    {
+        let manifest_dir = find_manifest_dir(rest);
+        let (_, pcfg) = load_project_config(&manifest_dir);
+        let police_on =
+            !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE") && pcfg.panic_police.unwrap_or(true);
+        if police_on {
+            let patterns = panic_patterns_resolved(&pcfg);
+            for finding in scan_panic_patterns(&manifest_dir, &patterns) {
+                let fp = diagnostic_fingerprint(
+                    "warning",
+                    &finding.code,
+                    &finding.file_rel,
+                    &finding.message,
+                );
+                if !seen_fingerprints.insert(fp.clone()) {
+                    continue;
+                }
+                let known = baseline.is_some_and(|set| set.contains(&fp));
+                if known {
+                    known_warnings += 1;
+                } else {
+                    warnings += 1;
+                }
+                fingerprints.push(fp);
+                if !opts.quiet {
+                    if opts.github {
+                        let severity = if known || opts.allow_warnings {
+                            "warning"
+                        } else {
+                            "error"
+                        };
+                        eprint!(
+                            "{}",
+                            github_annotation(
+                                severity,
+                                &finding.file_rel,
+                                Some(finding.line_no),
+                                Some(finding.col),
+                                &finding.message,
+                            )
+                        );
+                    }
+                    if !known {
+                        eprintln!(
+                            "error: {}\n  --> {}:{}:{}",
+                            finding.message, finding.file_rel, finding.line_no, finding.col
+                        );
+                    }
+                }
+                if opts.sarif.is_some() {
+                    sarif_entries.push(SarifEntry {
+                        rule: finding.code.clone(),
+                        level: "warning",
+                        message: finding.message.clone(),
+                        file: finding.file_rel.clone(),
+                        line: Some(finding.line_no),
+                        col: Some(finding.col),
+                    });
+                }
             }
         }
     }

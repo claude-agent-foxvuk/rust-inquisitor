@@ -44,6 +44,20 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 ## What's new in 0.2.x
 
+- **0.2.2 — panic police.** 🚨 Audits also scan your own sources for calls
+  that compile cleanly but crash at runtime (`.unwrap()`, `.expect(`,
+  `panic!`, `todo!`, `unimplemented!`) — the compiler is blind to them, the
+  inquisitor is not. Same verdicts, baseline amnesty, annotations and SARIF
+  as compiler warnings; disable with `RUST_INQUISITOR_NO_PANIC_POLICE=1` or
+  `panic_police = false`, customise via `panic_patterns` in
+  `.rust-inquisitor.toml`.
+- **0.2.2 — crab menu & kraken.** 🦀 `rust-inquisitor crab` lists the damage
+  the crab left in this project (files + backups, each with its restore
+  `mv`); `crab --finish` accepts the damage by deleting the backups —
+  restoring stays a manual, one-`mv`-at-a-time affair. 🐙
+  `rust-inquisitor kraken` is a pre-flight full sweep (all features × all
+  targets, strict clippy, docs) with one aggregated verdict; it only
+  inspects — no command run, no crab, no baseline writes.
 - **0.2.1:** the crab leaves its ASCII portrait in place of the eaten lines
   (and prints it — with a pompom hat in December); strict RUSTFLAGS and
   CI/release hardening fixes.
@@ -347,6 +361,10 @@ installed binary is cached between runs (keyed by OS + version).
   does not inherit the inquisitor — clippy-driver overwrites the workspace wrapper.
 - The explicit audit goes through `cargo build` (linker warnings included);
   the original command runs only after a clean audit, and is then a cache hit.
+- The panic police scans only the audited package's own `src/`, `tests/`,
+  `examples/`, `benches/` trees (skipping `#[cfg(test)]` regions and
+  comment-only lines) — not other workspace members when run from a virtual
+  root, and never dependencies.
 - IDEs (rust-analyzer etc.) may set their own wrappers/environment — passivity is
   guaranteed primarily for terminal cargo and CI.
 
