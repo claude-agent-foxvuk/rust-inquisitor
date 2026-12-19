@@ -845,6 +845,10 @@ pub(crate) struct AuditOptions {
     pub(crate) strict: bool,
     pub(crate) github: bool,
     pub(crate) sarif: Option<PathBuf>,
+    /// Unsafe ban switch (the campaign default is on; env/config may veto).
+    pub(crate) no_unsafe: bool,
+    /// Profile override for the panic police (mercy/cruel), if any.
+    pub(crate) panic_override: Option<bool>,
 }
 
 pub(crate) struct AuditResult {
@@ -917,6 +921,61 @@ pub(crate) struct PanicFinding {
     pub(crate) message: String,
 }
 
+/// Scan the package's own sources for `unsafe` blocks: the places where
+/// the programmer switched the compiler's safety checks off. Judged like
+/// panic-police findings when the unsafe ban is on (the default).
+pub(crate) fn scan_unsafe_blocks(manifest_dir: &Path) -> Vec<PanicFinding> {
+    const TOKENS: [&str; 6] = [
+        "unsafe {",
+        "unsafe{",
+        "unsafe fn",
+        "unsafe impl",
+        "unsafe trait",
+        "unsafe extern",
+    ];
+    let mut files: Vec<PathBuf> = Vec::new();
+    for sub in ["src", "tests", "examples", "benches"] {
+        collect_rs_files(&manifest_dir.join(sub), &mut files);
+    }
+    let build_rs = manifest_dir.join("build.rs");
+    if build_rs.is_file() {
+        files.push(build_rs);
+    }
+    files.sort();
+    files.dedup();
+    let mut findings = Vec::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let rel = path
+            .strip_prefix(manifest_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (i, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            let Some(pos) = TOKENS.iter().filter_map(|t| line.find(t)).min() else {
+                continue;
+            };
+            findings.push(PanicFinding {
+                code: "unsafe_block".to_string(),
+                file_rel: rel.clone(),
+                line_no: i as u32 + 1,
+                col: line[..pos].chars().count() as u32 + 1,
+                message: pick(
+                    "unsafe block — the compiler's checks are switched off here",
+                    "unsafe-блок — проверки компилятора здесь отключены",
+                )
+                .to_string(),
+            });
+        }
+    }
+    findings
+}
+
 /// Scan the package's own sources (src/, tests/, examples/, benches/) for
 /// panicking calls. `#[cfg(test)]` regions are skipped (test code unwraps
 /// legitimately) — tracked by naive brace counting, a heuristic: braces
@@ -930,6 +989,10 @@ pub(crate) fn scan_panic_patterns(
     let mut files: Vec<PathBuf> = Vec::new();
     for sub in ["src", "tests", "examples", "benches"] {
         collect_rs_files(&manifest_dir.join(sub), &mut files);
+    }
+    let build_rs = manifest_dir.join("build.rs");
+    if build_rs.is_file() {
+        files.push(build_rs);
     }
     files.sort();
     files.dedup();
@@ -1357,11 +1420,78 @@ pub(crate) fn run_audit(
     {
         let manifest_dir = find_manifest_dir(rest);
         let (_, pcfg) = load_project_config(&manifest_dir);
-        let police_on =
-            !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE") && pcfg.panic_police.unwrap_or(true);
+        let police_on = match opts.panic_override {
+            Some(v) => v,
+            None => {
+                !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE") && pcfg.panic_police.unwrap_or(true)
+            }
+        };
         if police_on {
             let patterns = panic_patterns_resolved(&pcfg);
             for finding in scan_panic_patterns(&manifest_dir, &patterns) {
+                let fp = diagnostic_fingerprint(
+                    "warning",
+                    &finding.code,
+                    &finding.file_rel,
+                    &finding.message,
+                );
+                if !seen_fingerprints.insert(fp.clone()) {
+                    continue;
+                }
+                let known = baseline.is_some_and(|set| set.contains(&fp));
+                if known {
+                    known_warnings += 1;
+                } else {
+                    warnings += 1;
+                }
+                fingerprints.push(fp);
+                warning_files.push((finding.file_rel.clone(), known));
+                if !opts.quiet {
+                    if opts.github {
+                        let severity = if known || opts.allow_warnings {
+                            "warning"
+                        } else {
+                            "error"
+                        };
+                        eprint!(
+                            "{}",
+                            github_annotation(
+                                severity,
+                                &finding.file_rel,
+                                Some(finding.line_no),
+                                Some(finding.col),
+                                &finding.message,
+                            )
+                        );
+                    }
+                    if !known {
+                        eprintln!(
+                            "error: {}\n  --> {}:{}:{}",
+                            finding.message, finding.file_rel, finding.line_no, finding.col
+                        );
+                    }
+                }
+                if opts.sarif.is_some() {
+                    sarif_entries.push(SarifEntry {
+                        rule: finding.code.clone(),
+                        level: "warning",
+                        message: finding.message.clone(),
+                        file: finding.file_rel.clone(),
+                        line: Some(finding.line_no),
+                        col: Some(finding.col),
+                    });
+                }
+            }
+        }
+    }
+
+    // Unsafe ban (on by default): judge unsafe blocks exactly like warnings.
+    if opts.no_unsafe {
+        let manifest_dir = find_manifest_dir(rest);
+        let (_, pcfg) = load_project_config(&manifest_dir);
+        let unsafe_on = !env_flag("RUST_INQUISITOR_NO_UNSAFE") && pcfg.no_unsafe.unwrap_or(true);
+        if unsafe_on {
+            for finding in scan_unsafe_blocks(&manifest_dir) {
                 let fp = diagnostic_fingerprint(
                     "warning",
                     &finding.code,

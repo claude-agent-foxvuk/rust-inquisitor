@@ -44,6 +44,15 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 ## What's new in 0.2.x
 
+- **0.3.0 — the compiler gets pickier everywhere.** 🚫 `unsafe` blocks now
+  count as warnings **by default** (off with `no_unsafe = false` in config
+  or `RUST_INQUISITOR_NO_UNSAFE=1`); 🎭 `--profile mercy|normal|cruel` sets
+  the cruelty level; 📏 `carpet` lifts every `#[allow]` hiding place
+  (blanket allows first); 🗡️ `file <path>` audits one file; 👃 `sniff`
+  intercepts foreign cargo output from stdin and escalates it; 🧭 the
+  compass hints the next step after each verdict; 🔔
+  `RUST_INQUISITOR_ON_FAIL` fires your hook on a block; ⏳ baseline amnesty
+  can expire on a date; 🚨 the panic police now also scans `build.rs`.
 - **0.2.4:** 🗺️ `rust-inquisitor map` — the map of sins: one quiet audit
   rendered as a per-file heat list (blocking vs baseline-known), worst file
   first. Inspection only — it never blocks by itself.

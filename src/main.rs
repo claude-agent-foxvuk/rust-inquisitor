@@ -54,6 +54,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let mut allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
     let mut strict = false;
     let mut github = false;
+    let mut profile: Option<String> = None;
     let mut sarif: Option<PathBuf> = match env::var("RUST_INQUISITOR_SARIF") {
         Ok(v) if v == "1" => Some(PathBuf::from("rust-inquisitor.sarif")),
         Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
@@ -75,6 +76,26 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             "--github" => {
                 github = true;
                 i += 1;
+            }
+            "--profile" => match argv.get(i + 1) {
+                Some(v) if matches!(v.as_str(), "mercy" | "normal" | "cruel") => {
+                    profile = Some(v.clone());
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("[rust-inquisitor] usage: --profile mercy|normal|cruel");
+                    return EXIT_BLOCKED_WARNINGS;
+                }
+            },
+            _ if argv[i].starts_with("--profile=") => {
+                let v = &argv[i]["--profile=".len()..];
+                if matches!(v, "mercy" | "normal" | "cruel") {
+                    profile = Some(v.to_string());
+                    i += 1;
+                } else {
+                    eprintln!("[rust-inquisitor] usage: --profile mercy|normal|cruel");
+                    return EXIT_BLOCKED_WARNINGS;
+                }
             }
             "--sarif" => {
                 sarif = Some(PathBuf::from("rust-inquisitor.sarif"));
@@ -145,6 +166,15 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     if sub == "map" {
         return map_command(&rest, cargo_cmd, allow_warnings, github);
     }
+    if sub == "carpet" {
+        return carpet_command(&rest);
+    }
+    if sub == "file" {
+        return file_command(&rest, cargo_cmd, allow_warnings, github);
+    }
+    if sub == "sniff" && !is_shim {
+        return sniff_command();
+    }
 
     // Non-compiler commands skip the audit and pass straight through.
     if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
@@ -156,9 +186,27 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     // === Audit ===
     let manifest_dir = find_manifest_dir(&rest);
     let (_, project_cfg) = load_project_config(&manifest_dir);
-    let strict = resolve_strict(strict, &project_cfg);
-    let allow_warnings = resolve_allow_warnings(allow_warnings, &project_cfg);
+    let mut strict = resolve_strict(strict, &project_cfg);
+    let mut allow_warnings = resolve_allow_warnings(allow_warnings, &project_cfg);
     let github = resolve_github(github, &project_cfg);
+    // 🎭 Profile: mercy forgives warnings and mutes the police;
+    // cruel forces strict mode and the panic police (unsafe ban is
+    // already on by default — see AuditOptions::no_unsafe).
+    let mut panic_override: Option<bool> = None;
+    let mut no_unsafe = true;
+    match profile.as_deref() {
+        Some("mercy") => {
+            allow_warnings = true;
+            strict = false;
+            panic_override = Some(false);
+            no_unsafe = false;
+        }
+        Some("cruel") => {
+            strict = true;
+            panic_override = Some(true);
+        }
+        _ => {}
+    }
     let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
         None
     } else {
@@ -173,6 +221,8 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             strict,
             github,
             sarif,
+            no_unsafe,
+            panic_override,
         },
         cargo_cmd,
         baseline.as_ref(),
@@ -222,6 +272,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 EPITAPHS_RU[(audit.errors as usize) % 4]
             )
         );
+        fire_on_fail_hook();
         return EXIT_FATAL;
     }
 
@@ -268,6 +319,13 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 )
             );
         }
+        print_compass(
+            &manifest_dir,
+            audit.errors,
+            audit.warnings,
+            audit.known_warnings,
+        );
+        fire_on_fail_hook();
         return EXIT_BLOCKED_WARNINGS;
     }
 
@@ -284,6 +342,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 audit.exit_code
             );
         }
+        fire_on_fail_hook();
         return audit.exit_code;
     }
 
@@ -337,6 +396,12 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
         );
     }
 
+    print_compass(
+        &manifest_dir,
+        audit.errors,
+        audit.warnings,
+        audit.known_warnings,
+    );
     maybe_crab(&manifest_dir);
 
     // === Clean: run the original command for real ===
@@ -953,5 +1018,41 @@ mod tests {
         assert_eq!(heat_bar(5, 5).chars().count(), 24);
         assert_eq!(heat_bar(1, 5).chars().count(), 5);
         assert!(heat_bar(1, 100).chars().count() >= 1);
+    }
+
+    #[test]
+    fn carpet_sniff_compass_dates() {
+        assert_eq!(
+            allow_attr_of("    #[allow(unused_variables)]"),
+            Some("unused_variables".to_string())
+        );
+        assert_eq!(allow_attr_of("    let x = foo.allow(1);"), None);
+        assert!(is_blanket_allow("warnings"));
+        assert!(is_blanket_allow("dead_code, warnings"));
+        assert!(!is_blanket_allow("dead_code"));
+        assert_eq!(
+            carpet_counts("#[allow(warnings)]\n// #[allow(dead_code)]\n#[allow(dead_code)]\n"),
+            (2, 1)
+        );
+        assert_eq!(sniff_class("warning: unused variable"), 1);
+        assert_eq!(sniff_class("error[E0308]: mismatched types"), 2);
+        assert_eq!(sniff_class("   Compiling demo v0.1.0"), 0);
+        assert!(compass_hint(1, 5, 0, false, 0).is_none());
+        assert!(compass_hint(0, 0, 0, false, 2).is_some_and(|(en, _)| en.contains("crab")));
+        assert!(
+            compass_hint(0, 3, 0, false, 0).is_some_and(|(en, _)| en.contains("ratchet --set"))
+        );
+        assert!(compass_hint(0, 3, 0, true, 0).is_some_and(|(en, _)| en.contains("fix")));
+        assert!(compass_hint(0, 0, 2, true, 0).is_some_and(|(en, _)| en.contains("--prune")));
+        assert_eq!(parse_ymd("2026-12-19"), Some((2026, 12, 19)));
+        assert_eq!(parse_ymd("2026-13-01"), None);
+        assert_eq!(parse_ymd("soon"), None);
+        assert!(ymd_expired((2026, 1, 1), (2026, 1, 2)));
+        assert!(!ymd_expired((2026, 1, 1), (2026, 1, 1)));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20454), (2026, 1, 1));
+        assert!(path_matches("src/lib.rs", "lib.rs"));
+        assert!(path_matches("src/lib.rs", "/tmp/proj/src/lib.rs"));
+        assert!(!path_matches("src/lib.rs", "src/other.rs"));
     }
 }

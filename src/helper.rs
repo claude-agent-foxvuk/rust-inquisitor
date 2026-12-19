@@ -110,6 +110,7 @@ Usage:
   rust-inquisitor --strict <cargo-command> [...]          # strict audit (all targets, pedantic, forced lints)
   rust-inquisitor --github <cargo-command> [...]          # GitHub Actions annotations (::error/::warning)
   rust-inquisitor --sarif[=path] <cargo-command> [...]    # write a SARIF 2.1.0 report
+  rust-inquisitor --profile mercy|normal|cruel <cargo-command> [...]  # how picky to be (cruel: strict + panic police + unsafe ban)
 
 Passive modes (nothing to launch):
   1) Globally, via cargo config (recommended):
@@ -144,10 +145,13 @@ Passive setup built into the binary (no scripts needed):
   rust-inquisitor fix                             # 🪓 axe: apply autofixes (cargo fix + clippy --fix), then re-audit
   rust-inquisitor ratchet [--set|--clear]         # 🧊 warning ceiling that only tightens
   rust-inquisitor map                               # 🗺️ map of sins: warnings per file, worst first
+  rust-inquisitor carpet                            # 📏 lift the carpet: every #[allow] hiding warnings
+  rust-inquisitor file <path>                       # 🗡️ audit one file only
+  rust-inquisitor sniff                           # 👃 radio intercept: escalate foreign cargo output from stdin
   rust-inquisitor baseline --prune                   # drop fingerprints of fixed warnings
 
 Project config (.rust-inquisitor.toml, searched upward): strict, allow_warnings,
-baseline, crab, github, panic_police, panic_patterns. Precedence: flags > env > config > defaults.
+baseline, crab, github, panic_police, panic_patterns, no_unsafe. Precedence: flags > env > config > defaults.
 Defaults are maximally strict: strict mode is ON unless you turn it off.
 
 Exit codes:
@@ -166,6 +170,9 @@ Environment variables:
   RUST_INQUISITOR_LANG=en|ru         message language (default: system locale)
   RUST_INQUISITOR_NO_BASELINE=1        ignore .rust-inquisitor-baseline if present
   RUST_INQUISITOR_NO_RATCHET=1         ignore the ratchet ceiling if present
+  RUST_INQUISITOR_NO_UNSAFE=1        disable the default unsafe ban
+  RUST_INQUISITOR_ON_FAIL=cmd        run a hook command when the verdict blocks
+  RUST_INQUISITOR_BASELINE_EXPIRES=YYYY-MM-DD  baseline amnesty deadline (or <baseline>.expires file)
   RUST_INQUISITOR_BASELINE=path        baseline file (default: <workspace-root>/.rust-inquisitor-baseline)
 
 How it works: audit-first — `cargo check/clippy --message-format=json` runs first,
@@ -185,6 +192,7 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor --strict <cargo-команда> [...]          # строгий аудит (все цели, pedantic, force-warn)
   rust-inquisitor --github <cargo-команда> [...]          # аннотации GitHub Actions (::error/::warning)
   rust-inquisitor --sarif[=path] <cargo-команда> [...]    # писать SARIF 2.1.0 отчёт
+  rust-inquisitor --profile mercy|normal|cruel <cargo-команда> [...]  # насколько придираться (cruel: strict + полиция паники + запрет unsafe)
 
 Пассивные режимы (ничего запускать не надо):
   1) Глобально, через конфиг cargo (рекомендуется):
@@ -219,10 +227,13 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor fix                             # 🪓 секира: автофиксы (cargo fix + clippy --fix), потом переаудит
   rust-inquisitor ratchet [--set|--clear]         # 🧊 потолок предупреждений, который только ужесточается
   rust-inquisitor map                               # 🗺️ карта грехов: предупреждения по файлам, худшие сверху
+  rust-inquisitor carpet                            # 📏 под ковёр: все #[allow], прячущие предупреждения
+  rust-inquisitor file <path>                       # 🗡️ аудит только одного файла
+  rust-inquisitor sniff                           # 👃 радиоперехват: эскалация чужого вывода cargo из stdin
   rust-inquisitor baseline --prune                   # убрать отпечатки исправленных варнингов
 
 Конфиг проекта (.rust-inquisitor.toml, поиск вверх): strict, allow_warnings,
-baseline, crab, github, panic_police, panic_patterns. Приоритет: флаги > env > конфиг > дефолты.
+baseline, crab, github, panic_police, panic_patterns, no_unsafe. Приоритет: флаги > env > конфиг > дефолты.
 Дефолты максимально строгие: strict включён, пока явно не выключишь.
 
 Коды выхода:
@@ -241,6 +252,9 @@ baseline, crab, github, panic_police, panic_patterns. Приоритет: фла
   RUST_INQUISITOR_LANG=en|ru         язык сообщений (по умолчанию — язык системы)
   RUST_INQUISITOR_NO_BASELINE=1        игнорировать .rust-inquisitor-baseline
   RUST_INQUISITOR_NO_RATCHET=1         игнорировать потолок храповика, если он есть
+  RUST_INQUISITOR_NO_UNSAFE=1        отключить запрет unsafe (по умолчанию включён)
+  RUST_INQUISITOR_ON_FAIL=cmd        выполнить команду-хук при блокирующем вердикте
+  RUST_INQUISITOR_BASELINE_EXPIRES=YYYY-MM-DD  дедлайн амнистии baseline (или файл <baseline>.expires)
   RUST_INQUISITOR_BASELINE=path        файл baseline (по умолчанию: <корень workspace>/.rust-inquisitor-baseline)
 
 Работает аудитом: сперва `cargo check/clippy --message-format=json`,
@@ -377,6 +391,7 @@ pub(crate) struct ProjectConfig {
     pub(crate) github: Option<bool>,
     pub(crate) panic_police: Option<bool>,
     pub(crate) panic_patterns: Option<Vec<String>>,
+    pub(crate) no_unsafe: Option<bool>,
 }
 
 pub(crate) fn parse_config_bool(value: &str) -> Option<bool> {
@@ -439,6 +454,7 @@ pub(crate) fn parse_project_config_text(text: &str, base_dir: &Path) -> ProjectC
             "crab" => cfg.crab = parse_config_bool(value),
             "github" => cfg.github = parse_config_bool(value),
             "panic_police" | "panic-police" => cfg.panic_police = parse_config_bool(value),
+            "no_unsafe" | "no-unsafe" => cfg.no_unsafe = parse_config_bool(value),
             "panic_patterns" | "panic-patterns" => {
                 cfg.panic_patterns = Some(
                     value
@@ -500,6 +516,16 @@ pub(crate) fn resolve_github(cli_override: bool, cfg: &ProjectConfig) -> bool {
 }
 
 pub(crate) fn load_baseline(path: &Path) -> Option<std::collections::HashSet<String>> {
+    if baseline_expired(path) {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] ⏳ baseline amnesty expired — known warnings are no longer forgiven. Re-record with `rust-inquisitor baseline` if still intended.",
+                "[rust-inquisitor] ⏳ срок амнистии baseline истёк — известные предупреждения больше не прощаются. Перезапиши `rust-inquisitor baseline`, если так задумано.",
+            )
+        );
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     Some(
         text.lines()
@@ -1656,6 +1682,8 @@ pub(crate) fn kraken_command(
             strict: true,
             github,
             sarif: if idx == 0 { sarif.clone() } else { None },
+            no_unsafe: true,
+            panic_override: None,
         };
         let (label_en, label_ru) = match *sub {
             "check" => (
@@ -1860,6 +1888,8 @@ pub(crate) fn fix_command(
         strict: true,
         github,
         sarif,
+        no_unsafe: true,
+        panic_override: None,
     };
     let r = run_audit("clippy", &forward, &opts, cargo_cmd, baseline.as_ref());
     if r.errors > 0 {
@@ -1954,6 +1984,8 @@ pub(crate) fn ratchet_command(rest: &[String], cargo_cmd: &Path) -> i32 {
         strict,
         github: false,
         sarif: None,
+        no_unsafe: true,
+        panic_override: None,
     };
     let r = run_audit("check", &audit_args, &opts, cargo_cmd, baseline.as_ref());
     let ceiling = load_ratchet(&path);
@@ -2140,6 +2172,8 @@ pub(crate) fn map_command(
         strict: resolve_strict(false, &pcfg),
         github,
         sarif: None,
+        no_unsafe: true,
+        panic_override: None,
     };
     let r = run_audit("check", rest, &opts, cargo_cmd, baseline.as_ref());
     let rows = aggregate_sins(&r.warning_files);
@@ -2211,6 +2245,399 @@ pub(crate) fn map_command(
         return EXIT_FATAL;
     }
     0
+}
+
+/// Parse a `YYYY-MM-DD` date.
+pub(crate) fn parse_ymd(s: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = s.trim().split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+/// True when `today` is strictly past `expires` (amnesty dies after its date).
+pub(crate) fn ymd_expired(expires: (i32, u32, u32), today: (i32, u32, u32)) -> bool {
+    today > expires
+}
+
+/// Civil date (y, m, d) from days since 1970-01-01 (Hinnant's algorithm).
+pub(crate) fn civil_from_days(z_in: i64) -> (i32, u32, u32) {
+    let z = z_in + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as i32, m, d)
+}
+
+pub(crate) fn today_ymd() -> (i32, u32, u32) {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    civil_from_days(days)
+}
+
+/// Baseline amnesty expiry: env `RUST_INQUISITOR_BASELINE_EXPIRES=YYYY-MM-DD`
+/// wins, else the sidecar `<baseline>.expires` file holding the date.
+pub(crate) fn baseline_expired(path: &Path) -> bool {
+    let raw = env::var("RUST_INQUISITOR_BASELINE_EXPIRES")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::fs::read_to_string(format!("{}.expires", path.display())).ok());
+    let Some(raw) = raw else {
+        return false;
+    };
+    let Some(expires) = parse_ymd(&raw) else {
+        return false;
+    };
+    ymd_expired(expires, today_ymd())
+}
+
+/// If the line carries an `#[allow(...)]` attribute, return its inner text.
+pub(crate) fn allow_attr_of(line: &str) -> Option<String> {
+    let idx = line.find("allow(")?;
+    let before = &line[..idx];
+    if !before.contains("#[") && !before.contains("#![") {
+        return None;
+    }
+    let after = &line[idx + "allow(".len()..];
+    Some(after.split(')').next().unwrap_or("").trim().to_string())
+}
+
+/// A blanket allow hides everything (`#[allow(warnings)]`).
+pub(crate) fn is_blanket_allow(inner: &str) -> bool {
+    inner.split(',').any(|p| p.trim() == "warnings")
+}
+
+/// Count allow attributes in one source text: (total, blanket).
+pub(crate) fn carpet_counts(text: &str) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut blanket = 0usize;
+    for line in text.lines() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        if let Some(inner) = allow_attr_of(line) {
+            total += 1;
+            if is_blanket_allow(&inner) {
+                blanket += 1;
+            }
+        }
+    }
+    (total, blanket)
+}
+
+/// `rust-inquisitor carpet` — 📏 lift the carpet: list every `#[allow(...)]`
+/// hiding warnings in this package's own sources (blanket allows flagged).
+pub(crate) fn carpet_command(rest: &[String]) -> i32 {
+    let manifest_dir = find_manifest_dir(rest);
+    let mut files: Vec<PathBuf> = Vec::new();
+    for sub in ["src", "tests", "examples", "benches"] {
+        collect_rs_files(&manifest_dir.join(sub), &mut files);
+    }
+    let build_rs = manifest_dir.join("build.rs");
+    if build_rs.is_file() {
+        files.push(build_rs);
+    }
+    files.sort();
+    files.dedup();
+    let mut rows: Vec<(String, usize, usize)> = Vec::new();
+    let mut tot = 0usize;
+    let mut tot_blanket = 0usize;
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let (total, blanket) = carpet_counts(&text);
+        if total > 0 {
+            let rel = path
+                .strip_prefix(&manifest_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            rows.push((rel, total, blanket));
+            tot += total;
+            tot_blanket += blanket;
+        }
+    }
+    if rows.is_empty() {
+        eprintln!(
+            "{}",
+            pick(
+                "📏 carpet: nothing hidden — no #[allow] anywhere.",
+                "📏 под ковёр: ничего не спрятано — #[allow] нигде нет.",
+            )
+        );
+        return 0;
+    }
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    eprintln!(
+        "{}",
+        pick(
+            "📏 under the carpet (worst first):",
+            "📏 под ковёр (худшие сверху):",
+        )
+    );
+    for (file, total, blanket) in &rows {
+        eprintln!("  {:>3}  {} [blanket: {}]", total, file, blanket);
+    }
+    eprintln!(
+        "{}",
+        pick(
+            &format!(
+                "[rust-inquisitor] 📏 carpet: {tot} allow(s) in {} file(s), {tot_blanket} blanket. Inspection only.",
+                rows.len()
+            ),
+            &format!(
+                "[rust-inquisitor] 📏 под ковёр: всего allow: {tot} в файлах: {}, из них blanket: {tot_blanket}. Только осмотр.",
+                rows.len()
+            )
+        )
+    );
+    0
+}
+
+/// Does a diagnostic file path match the user's target path? Either side
+/// may be relative or absolute; a suffix match on a path boundary counts.
+pub(crate) fn path_matches(entry: &str, target: &str) -> bool {
+    let e = entry.replace('\\', "/");
+    let t = target.replace('\\', "/");
+    if e == t {
+        return true;
+    }
+    let ends = |hay: &str, needle: &str| {
+        hay.len() > needle.len()
+            && hay.ends_with(needle)
+            && hay.as_bytes()[hay.len() - needle.len() - 1] == b'/'
+    };
+    ends(&e, &t) || ends(&t, &e)
+}
+
+/// `rust-inquisitor file <path>` — 🗡️ audit one file only: findings whose
+/// path matches, nothing else. Errors elsewhere are reported but cannot be
+/// attributed to a file by the audit, so they still come out fatal.
+pub(crate) fn file_command(
+    rest: &[String],
+    cargo_cmd: &Path,
+    allow_cli: bool,
+    github_cli: bool,
+) -> i32 {
+    let Some(pos) = rest.iter().position(|a| !a.starts_with('-')) else {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 🗡️ usage: rust-inquisitor file <path> [--manifest-path=P]",
+                "[rust-inquisitor] 🗡️ использование: rust-inquisitor file <path> [--manifest-path=P]",
+            )
+        );
+        return EXIT_BLOCKED_WARNINGS;
+    };
+    let target = rest[pos].clone();
+    let mut audit_args: Vec<String> = rest.to_vec();
+    audit_args.remove(pos);
+    audit_args.retain(|a| a != "--");
+    let manifest_dir = find_manifest_dir(&audit_args);
+    let (_, pcfg) = load_project_config(&manifest_dir);
+    let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
+    let github = resolve_github(github_cli, &pcfg);
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    let opts = AuditOptions {
+        allow_warnings,
+        quiet: true,
+        strict: resolve_strict(false, &pcfg),
+        github,
+        sarif: None,
+        no_unsafe: true,
+        panic_override: None,
+    };
+    let r = run_audit("check", &audit_args, &opts, cargo_cmd, baseline.as_ref());
+    let mine: Vec<(String, bool)> = r
+        .warning_files
+        .iter()
+        .filter(|(f, _)| path_matches(f, &target))
+        .cloned()
+        .collect();
+    let rows = aggregate_sins(&mine);
+    let blocking: usize = rows.iter().map(|row| row.1).sum();
+    let known: usize = rows.iter().map(|row| row.2).sum();
+    if rows.is_empty() && r.errors == 0 {
+        eprintln!(
+            "{}",
+            pick(
+                &format!("🗡️ file {target}: clean — no sins in this file."),
+                &format!("🗡️ файл {target}: чисто — грехов в этом файле нет."),
+            )
+        );
+        return 0;
+    }
+    for (file, b, k) in &rows {
+        eprintln!("  {} [blocking: {}, known: {}]", file, b, k);
+    }
+    eprintln!(
+        "{}",
+        pick(
+            &format!("[rust-inquisitor] 🗡️ file {target}: blocking: {blocking}, known: {known}."),
+            &format!(
+                "[rust-inquisitor] 🗡️ файл {target}: блокирующих: {blocking}, известных: {known}."
+            )
+        )
+    );
+    if r.errors > 0 {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 🗡️ file: errors: {} somewhere in the project — fatal regardless of file.",
+                    r.errors
+                ),
+                &format!(
+                    "[rust-inquisitor] 🗡️ файл: ошибок: {} где-то в проекте — фатально вне зависимости от файла.",
+                    r.errors
+                )
+            )
+        );
+        return EXIT_FATAL;
+    }
+    if blocking > 0 && !allow_warnings {
+        return EXIT_BLOCKED_WARNINGS;
+    }
+    0
+}
+
+/// Classify one line of foreign cargo output: 0 = other, 1 = warning, 2 = error.
+pub(crate) fn sniff_class(line: &str) -> u8 {
+    let t = line.trim_start();
+    if t.starts_with("error") {
+        2
+    } else if t.starts_with("warning") {
+        1
+    } else {
+        0
+    }
+}
+
+/// `rust-inquisitor sniff` — 👃 radio intercept: read foreign (cargo-style)
+/// diagnostics from stdin, escalate them like our own (warning → error,
+/// error → fatal error), print the stream through and exit 2/101 by findings.
+pub(crate) fn sniff_command() -> i32 {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    let mut warnings = 0usize;
+    let mut errors = 0usize;
+    for line in stdin.lock().lines().map_while(Result::ok) {
+        match sniff_class(&line) {
+            2 => errors += 1,
+            1 => warnings += 1,
+            _ => {}
+        }
+        println!("{}", escalate_line(&line, false));
+    }
+    eprintln!(
+        "{}",
+        pick(
+            &format!(
+                "[rust-inquisitor] 👃 sniff: intercepted {warnings} warning line(s), {errors} error line(s)."
+            ),
+            &format!(
+                "[rust-inquisitor] 👃 радиоперехват: перехвачено строк-предупреждений: {warnings}, строк-ошибок: {errors}."
+            )
+        )
+    );
+    if errors > 0 {
+        EXIT_FATAL
+    } else if warnings > 0 {
+        EXIT_BLOCKED_WARNINGS
+    } else {
+        0
+    }
+}
+
+/// One next-step hint for the verdict, or None when there is nothing to add.
+pub(crate) fn compass_hint(
+    errors: usize,
+    warnings: usize,
+    known: usize,
+    ratchet_set: bool,
+    crab_backups: usize,
+) -> Option<(&'static str, &'static str)> {
+    if errors > 0 {
+        return None;
+    }
+    if crab_backups > 0 {
+        return Some((
+            "🧭 compass: the crab left backups — `rust-inquisitor crab` shows the damage.",
+            "🧭 компас: у краба лежат бэкапы — `rust-inquisitor crab` покажет повреждения.",
+        ));
+    }
+    if warnings > 0 && !ratchet_set {
+        return Some((
+            "🧭 compass: lock the ceiling — `rust-inquisitor ratchet --set`.",
+            "🧭 компас: зафиксируй потолок — `rust-inquisitor ratchet --set`.",
+        ));
+    }
+    if warnings > 0 {
+        return Some((
+            "🧭 compass: try the axe — `rust-inquisitor fix`.",
+            "🧭 компас: попробуй секиру — `rust-inquisitor fix`.",
+        ));
+    }
+    if known > 0 {
+        return Some((
+            "🧭 compass: the baseline can be cleaned — `rust-inquisitor baseline --prune`.",
+            "🧭 компас: baseline можно почистить — `rust-inquisitor baseline --prune`.",
+        ));
+    }
+    if !ratchet_set {
+        return Some((
+            "🧭 compass: spotless — lock the zero with `rust-inquisitor ratchet --set`.",
+            "🧭 компас: чисто — зафиксируй ноль: `rust-inquisitor ratchet --set`.",
+        ));
+    }
+    None
+}
+
+pub(crate) fn print_compass(manifest_dir: &Path, errors: usize, warnings: usize, known: usize) {
+    let ratchet_set = load_ratchet(&ratchet_path_for(manifest_dir)).is_some();
+    let mut baks: Vec<PathBuf> = Vec::new();
+    collect_crab_backups(&find_workspace_root(manifest_dir), &mut baks);
+    if let Some((en, ru)) = compass_hint(errors, warnings, known, ratchet_set, baks.len()) {
+        eprintln!("{}", pick(en, ru));
+    }
+}
+
+/// 🔔 Siren: when the verdict blocks, run the user's hook command
+/// (`RUST_INQUISITOR_ON_FAIL`), e.g. a messenger notification. Best-effort:
+/// spawn failure or a nonzero hook exit never changes our verdict.
+pub(crate) fn fire_on_fail_hook() {
+    let Ok(cmd) = env::var("RUST_INQUISITOR_ON_FAIL") else {
+        return;
+    };
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return;
+    }
+    let spawned = if cfg!(windows) {
+        Command::new("cmd").args(["/C", cmd]).spawn()
+    } else {
+        Command::new("sh").args(["-c", cmd]).spawn()
+    };
+    if let Ok(mut child) = spawned {
+        let _ = child.wait();
+    }
 }
 
 pub(crate) fn doctor(args: &[String]) -> i32 {
@@ -2635,7 +3062,7 @@ pub(crate) const COMP_BASH: &str = r##"_rust_inquisitor() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map --allow-warnings --strict --github --sarif --help --version"
+    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map carpet file sniff --allow-warnings --strict --github --sarif --help --version"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subs" -- "$cur") )
         return
@@ -2672,6 +3099,9 @@ _rust_inquisitor() {
     'fix:apply autofixes, then re-audit'
     'ratchet:warning ceiling that only tightens'
     'map:map of sins (warnings per file)'
+    'carpet:list #[allow] hiding places'
+    'file:audit one file only'
+    'sniff:escalate foreign cargo output from stdin'
     '--allow-warnings:forgive warnings'
     '--strict:strict audit (all targets, pedantic, force-warn)'
     '--github:GitHub Actions annotations'
@@ -2684,7 +3114,7 @@ _rust_inquisitor() {
 _rust_inquisitor "$@"
 "##;
 
-pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map"
+pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map carpet file sniff"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from install-passive uninstall-passive" -l mode -r -f -a "wrapper shim both"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
 complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
@@ -2697,7 +3127,7 @@ complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary
 
 pub(crate) const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','fix','ratchet','map','--allow-warnings','--strict','--github','--sarif','--help','--version')
+    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','fix','ratchet','map','carpet','file','sniff','--allow-warnings','--strict','--github','--sarif','--help','--version')
     $subs -like "$wordToComplete*" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
@@ -2769,6 +3199,8 @@ pub(crate) fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
             strict,
             github: false,
             sarif,
+            no_unsafe: true,
+            panic_override: None,
         },
         cargo_cmd,
         None,

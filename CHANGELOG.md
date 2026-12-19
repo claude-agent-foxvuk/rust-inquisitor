@@ -4,6 +4,20 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-19
+
+### Added
+
+- 🚫 The unsafe ban is now ON BY DEFAULT: `unsafe` blocks in your own sources are judged as warnings (baseline amnesty applies); disable with `no_unsafe = false` in config or `RUST_INQUISITOR_NO_UNSAFE=1`.
+- 🎭 `--profile mercy|normal|cruel`: mercy forgives warnings and mutes the panic police; cruel forces strict mode and the panic police on.
+- 📏 `carpet`: lists every `#[allow(...)]` hiding warnings in your sources, blanket `#[allow(warnings)]` flagged separately.
+- 🗡️ `file <path>`: audit a single file and report only its sins.
+- 👃 `sniff`: radio intercept — escalates foreign cargo-style diagnostics from stdin (warning → error, error → fatal error) with the usual exit codes.
+- 🧭 Compass: one next-step hint after the verdict (ratchet, crab backups, axe, baseline prune).
+- 🔔 Siren: `RUST_INQUISITOR_ON_FAIL=<cmd>` runs your hook command whenever the verdict blocks.
+- ⏳ Baseline amnesty deadline: `RUST_INQUISITOR_BASELINE_EXPIRES=YYYY-MM-DD` or a `<baseline>.expires` sidecar; after the date, known warnings block again.
+- 🚨 The panic police now also scans `build.rs`.
+
 ## [0.2.4] - 2026-12-19
 
 ### Added

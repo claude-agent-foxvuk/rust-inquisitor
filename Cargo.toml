@@ -1,6 +1,6 @@
 [package]
 name = "rust-inquisitor"
-version = "0.2.4"
+version = "0.3.0"
 # Rust 2024 edition (stable since 1.85). The let-chains used in the code require 1.88.
 edition = "2024"
 # MSRV: the minimum compiler that builds this. The latest stable for development is pinned in rust-toolchain.toml.
