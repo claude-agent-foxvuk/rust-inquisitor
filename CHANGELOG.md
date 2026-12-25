@@ -4,6 +4,12 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-25
+
+### Added
+
+- 🦀 Library target (`src/lib.rs`): the crate can now be used as a dependency, not only as a binary. For now exactly one thing is public — the library crab (`Crab`, `CrabConfig`, `Crabbed`): spawn it beside your application, guard runtime values with `Crab::guard`, and it periodically eats one of them. An eaten value reads back as `None` via `Crabbed::with` (the host picks the fallback or heals it with `restore`) — the library crab never touches sources, so it cannot break syntax or crash the host.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added

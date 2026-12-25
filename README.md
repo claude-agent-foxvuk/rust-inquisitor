@@ -44,6 +44,10 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 ## What's new in 0.2.x
 
+- **0.4.1 — the crab moves into the library.** 🦀 The crate now also builds
+  as a library (`rust_inquisitor`); for now only the crab is public API —
+  spawn a `Crab`, guard a runtime value, and it periodically eats one.
+  Eaten objects fall back instead of crashing (see "Library" below).
 - **0.4.0 — autopsy & the interrogator.** 🧬 `autopsy` folds identical
   findings into counted groups (root causes first) so cascades read as one
   line; 🕵️ `interrogate` asks each blocking warning group's fate — axe,
@@ -428,6 +432,31 @@ rust-inquisitor build --release   # self-audit
 
 The toolchain is pinned by `rust-toolchain.toml` (rustup downloads the specified
 channel with clippy/rustfmt automatically). Zero dependencies — builds offline.
+
+## Library
+
+The crate builds both a binary and a library. The library currently exposes
+exactly one inhabitant — 🦀 the crab:
+
+```rust
+use rust_inquisitor::{Crab, CrabConfig};
+use std::time::Duration;
+
+let crab = Crab::new(CrabConfig {
+    interval: Duration::from_secs(5),
+    seed: 42,
+});
+let enemy_tint = crab.guard("red"); // a value the crab may nibble
+
+// per frame: red while intact, a fallback once eaten — never a crash
+let tint = enemy_tint.with(|tint| *tint).unwrap_or("grey");
+enemy_tint.restore("red"); // heal / repaint when the game decides to
+```
+
+The library crab eats **runtime values**, never sources: it cannot produce
+syntax errors, and an eaten object simply reports `None` until the host
+gives it a fallback or a new value. This is separate from the CLI crab,
+which still edits files on passing audits (with backups, as always).
 
 ## Credits
 
