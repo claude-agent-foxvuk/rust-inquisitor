@@ -13,9 +13,11 @@
 //!   3. Passive cargo shim: the binary is named `cargo` and sits first in PATH —
 //!      every `cargo build|…` audits itself, no prefix needed.
 //!
-//! Code layout: `helper` (language, project config, installer, doctor,
-//! completions, baseline plumbing) and `destroyer` (audit engine,
-//! escalation, wrapper interception, strict injection, reporting, crab).
+//! Code layout: `destroyer` (audit engine, escalation, wrapper interception,
+//! strict injection, reporting, crab) plus the `helper` hub re-exporting the
+//! friendly machinery — `lang`, `help`, `config`, `diag`, `setup` (installer,
+//! doctor, completions) and the `cmd_*` command modules. Since 0.4.0 the old
+//! monolithic `helper.rs` is split along exactly those seams.
 //!
 //! 0.2.0: audits run through `build` (linker warnings included), inherited
 //! RUSTFLAGS are sanitized (`-A warnings`, `--cap-lints`), the baseline
@@ -31,8 +33,17 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+mod cmd_fix;
+mod cmd_inspect;
+mod cmd_judge;
+mod cmd_run;
+mod config;
 mod destroyer;
+mod diag;
+mod help;
 mod helper;
+mod lang;
+mod setup;
 
 use destroyer::*;
 use helper::*;
@@ -203,6 +214,12 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     }
     if sub == "customs" && !is_shim {
         return customs_command(&rest, cargo_cmd);
+    }
+    if sub == "autopsy" && !is_shim {
+        return autopsy_command(&rest, cargo_cmd, allow_warnings, github);
+    }
+    if sub == "interrogate" && !is_shim {
+        return interrogate_command(&rest, cargo_cmd, allow_warnings, github);
     }
 
     // Non-compiler commands skip the audit and pass straight through.
@@ -1104,6 +1121,7 @@ mod tests {
             line: Some(2),
             col: Some(9),
             message: "unused variable: `x`".to_string(),
+            fingerprint: "abc123".to_string(),
             known: false,
             is_error: false,
         };
@@ -1153,6 +1171,85 @@ mod tests {
                 completion_script(sh).is_some_and(|s| s.contains("customs")
                     && s.contains("grep")
                     && s.contains("max-seconds")),
+                "{sh}"
+            );
+        }
+    }
+
+    #[test]
+    fn autopsy_and_judge_grouping() {
+        let mk = |code: &str, message: &str, file: &str, known: bool, is_error: bool, fp: &str| {
+            AuditFinding {
+                code: code.to_string(),
+                file: file.to_string(),
+                line: Some(1),
+                col: Some(2),
+                message: message.to_string(),
+                fingerprint: fp.to_string(),
+                known,
+                is_error,
+            }
+        };
+        let findings = vec![
+            mk(
+                "unused_variables",
+                "unused variable: `a`",
+                "src/a.rs",
+                false,
+                false,
+                "fp1",
+            ),
+            mk(
+                "unused_variables",
+                "unused variable: `a`",
+                "src/b.rs",
+                false,
+                false,
+                "fp2",
+            ),
+            mk(
+                "unused_variables",
+                "unused variable: `b`",
+                "src/a.rs",
+                false,
+                false,
+                "fp3",
+            ),
+            mk("E0425", "cannot find function", "src/a.rs", false, true, ""),
+            mk("E0425", "cannot find function", "src/c.rs", false, true, ""),
+            mk("dead_code", "never used", "src/a.rs", true, false, "fp9"),
+        ];
+        let groups = autopsy_groups(&findings);
+        assert_eq!(groups.len(), 4);
+        assert!(
+            groups[0].is_error && groups[0].count == 2,
+            "errors first: {groups:?}"
+        );
+        assert_eq!(groups[0].first_file, "src/a.rs");
+        assert!(groups[1].count == 2 && !groups[1].is_error);
+        assert_eq!(groups[1].blocking, 2);
+        assert!(groups.iter().any(|g| g.known == 1 && g.code == "dead_code"));
+
+        let judge = judge_groups(&findings);
+        assert_eq!(judge.len(), 2);
+        assert_eq!(judge[0].count, 2);
+        assert_eq!(
+            judge[0].fingerprints,
+            vec!["fp1".to_string(), "fp2".to_string()]
+        );
+        assert!(judge.iter().all(|g| g.code != "dead_code"));
+
+        assert_eq!(judge_decision("F"), JudgeDecision::Fix);
+        assert_eq!(judge_decision(" fix "), JudgeDecision::Fix);
+        assert_eq!(judge_decision("BASELINE"), JudgeDecision::Baseline);
+        assert_eq!(judge_decision("b"), JudgeDecision::Baseline);
+        assert_eq!(judge_decision(""), JudgeDecision::Skip);
+        assert_eq!(judge_decision("whatever"), JudgeDecision::Skip);
+
+        for sh in ["bash", "zsh", "fish", "powershell"] {
+            assert!(
+                completion_script(sh)
+                    .is_some_and(|s| s.contains("autopsy") && s.contains("interrogate")),
                 "{sh}"
             );
         }

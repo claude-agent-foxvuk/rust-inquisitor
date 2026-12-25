@@ -4,6 +4,17 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-25
+
+### Added
+
+- 🧬 `autopsy [--clippy]`: folds one quiet audit into groups of identical findings — errors (root causes) first, then the loudest groups, each with a counter and its first occurrence, so a cascade of fifty identical errors reads as one line. Exit codes as usual (101 on errors, 2 on blocking warnings).
+- 🕵️ `interrogate [--clippy]`: the interrogator asks the fate of every blocking warning group in turn — `f` swing the axe, `b` record in the baseline, `s` skip (default; verdicts are executed once after questioning, then a final quiet re-audit reports what remains). Answers are read line-by-line from stdin, so they can be piped.
+
+### Changed
+
+- Internal refactor: the former 3800-line `helper.rs` is split into focused modules (`lang`, `help`, `config`, `diag`, `setup`, `cmd_fix`, `cmd_inspect`, `cmd_run`, `cmd_judge`) behind a thin re-export hub; behaviour is unchanged.
+
 ## [0.3.1] - 2026-12-25
 
 ### Added

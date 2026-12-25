@@ -3,7 +3,8 @@
 //! and rustdoc wrapper interception, strict `--force-warn` injection,
 //! GitHub annotations / SARIF reporting, and the crab. 🦀
 //! Everything here exists to make warnings impossible to ignore; the
-//! friendly machinery around it lives in [`crate::helper`].
+//! friendly machinery around it lives in the `helper` hub modules
+//! (`config`, `setup`, `cmd_*` — see `helper.rs` for the map).
 
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -33,7 +34,6 @@ pub(crate) fn escalate_line(line: &str, allow_warnings: bool) -> String {
     }
     line.to_string()
 }
-
 /// Escalate only the first line of a multi-line rendered diagnostic.
 pub(crate) fn escalate_rendered(rendered: &str, allow_warnings: bool) -> String {
     match rendered.find('\n') {
@@ -44,93 +44,6 @@ pub(crate) fn escalate_rendered(rendered: &str, allow_warnings: bool) -> String 
         ),
         None => escalate_line(rendered, allow_warnings),
     }
-}
-
-// ---------- minimal JSON string parser (no external crates) ----------
-
-pub(crate) fn parse_json_string_at(s: &str, open_quote: usize) -> Option<(String, usize)> {
-    let bytes = s.as_bytes();
-    let mut out = String::new();
-    let mut i = open_quote + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => return Some((out, i)),
-            b'\\' => {
-                i += 1;
-                if i >= bytes.len() {
-                    break;
-                }
-                match bytes[i] {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'u' => {
-                        let hex = s.get(i + 1..i + 5)?;
-                        let mut code = u32::from_str_radix(hex, 16).ok()?;
-                        i += 4;
-                        // surrogate pair \uD83D\uDE00
-                        if (0xD800..0xDC00).contains(&code)
-                            && s[i + 1..].starts_with("\\u")
-                            && let Some(hex2) = s.get(i + 3..i + 7)
-                            && let Ok(low) = u32::from_str_radix(hex2, 16)
-                            && (0xDC00..0xE000).contains(&low)
-                        {
-                            code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                            i += 6;
-                        }
-                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                    }
-                    other => out.push(other as char),
-                }
-                i += 1;
-            }
-            _ => {
-                let ch = s[i..].chars().next()?;
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    None
-}
-
-pub(crate) fn json_string_field(line: &str, field: &str) -> Option<String> {
-    let marker = format!("\"{field}\":\"");
-    let idx = line.find(&marker)?;
-    parse_json_string_at(line, idx + marker.len() - 1).map(|(v, _)| v)
-}
-
-/// In cargo JSON the main diagnostic comes AFTER its children: `rendered`
-/// first, then children with `level=note/help`, and only then the main
-/// `level`/`message`. So for cargo messages take the LAST occurrence.
-/// (Bare rustc JSON is the opposite: message/level come first — there, the first.)
-pub(crate) fn json_string_field_last(line: &str, field: &str) -> Option<String> {
-    let marker = format!("\"{field}\":\"");
-    let idx = line.rfind(&marker)?;
-    parse_json_string_at(line, idx + marker.len() - 1).map(|(v, _)| v)
-}
-
-pub(crate) fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Re-label one bare rustc diagnostic (one JSON line): rendered prefix
@@ -168,13 +81,11 @@ pub(crate) fn transform_raw_diagnostic(line: &str, allow_warnings: bool) -> Stri
 }
 
 // ---------- passive rustc-wrapper mode ----------
-
 /// We nested into ourselves (both rustc-wrapper and rustc-workspace-wrapper
 /// point at us): the outer layer passes through transparently, the inner transforms.
 pub(crate) fn is_self_nesting(argv0_name: &str, compiler: &str) -> bool {
     !argv0_name.is_empty() && base_name(compiler).as_deref() == Some(argv0_name)
 }
-
 /// Passive rustdoc mode: cargo was told `build.rustdoc = "<this binary>"`
 /// and invokes us directly with rustdoc arguments (no leading compiler
 /// path, but --crate-name and a .rs input are present).
@@ -183,11 +94,9 @@ pub(crate) fn is_rustdoc_wrapper_invocation(args: &[String]) -> bool {
         && args.iter().any(|a| a == "--crate-name")
         && args.iter().any(|a| a.ends_with(".rs"))
 }
-
 pub(crate) fn run_rustdoc_wrapper(args: &[String]) -> i32 {
     run_compiler_with("rustdoc", args, "")
 }
-
 pub(crate) fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
     let Some((compiler, compiler_args)) = args.split_first() else {
         eprintln!(
@@ -201,7 +110,6 @@ pub(crate) fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
     };
     run_compiler_with(compiler, compiler_args, argv0_name)
 }
-
 pub(crate) fn run_compiler_with(compiler: &str, compiler_args: &[String], argv0_name: &str) -> i32 {
     if is_self_nesting(argv0_name, compiler) {
         return match Command::new(compiler).args(compiler_args).status() {
@@ -319,7 +227,6 @@ pub(crate) fn run_compiler_with(compiler: &str, compiler_args: &[String], argv0_
 }
 
 // ---------- building the audit command ----------
-
 /// Per-subcommand flags that `cargo check` does not understand — dropped during the audit.
 pub(crate) const AUDIT_DROP_EXACT: &[&str] = &[
     "--no-run",
@@ -330,7 +237,6 @@ pub(crate) const AUDIT_DROP_EXACT: &[&str] = &[
     "--keep-going",
     "--open",
 ];
-
 pub(crate) fn build_audit_args(sub: &str, rest: &[String], strict: bool) -> (String, Vec<String>) {
     let mut out: Vec<String> = Vec::new();
     // `cargo nextest run …` audits as a plain `check`; skip its "run" token.
@@ -432,7 +338,6 @@ pub(crate) fn build_audit_args(sub: &str, rest: &[String], strict: bool) -> (Str
     };
     (audit_sub, out)
 }
-
 /// Lint groups/lints force-warned in strict mode. `--force-warn` cannot be
 /// lowered by `#[allow(...)]` in the code, so suppressed warnings resurface.
 pub(crate) const STRICT_RUSTC_LINTS: &[&str] = &[
@@ -442,7 +347,6 @@ pub(crate) const STRICT_RUSTC_LINTS: &[&str] = &[
     "rust-2018-idioms",
     "deprecated",
 ];
-
 pub(crate) fn strict_force_warn_flags(clippy: bool) -> Vec<String> {
     let mut flags = Vec::new();
     for lint in STRICT_RUSTC_LINTS {
@@ -455,7 +359,6 @@ pub(crate) fn strict_force_warn_flags(clippy: bool) -> Vec<String> {
     }
     flags
 }
-
 /// (env var name, value) carrying the strict `--force-warn` flags for the
 /// audit child: appended to the user's existing rustflags when present.
 pub(crate) fn strict_rustflags_env(clippy: bool) -> (String, String) {
@@ -485,7 +388,6 @@ pub(crate) fn strict_rustflags_env(clippy: bool) -> (String, String) {
         ("RUSTFLAGS".to_string(), flags.join(" "))
     }
 }
-
 /// Remove the inherited-flag tokens that would muffle the inquisitor before
 /// any warning is born: `-A warnings` silences the whole `warnings` group,
 /// and `--cap-lints <level>` caps every lint the compiler emits (a leftover
@@ -523,7 +425,6 @@ pub(crate) fn sanitize_rustflags_value(value: &str) -> (String, bool) {
     }
     (kept.join(" "), changed)
 }
-
 /// Sanitize inherited RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS for an audit child.
 /// Returns the variable to set and its cleaned value (possibly empty, which
 /// clears it); `None` when neither variable is present.
@@ -539,7 +440,6 @@ pub(crate) fn sanitized_rustflags_env() -> Option<(String, String)> {
     }
     None
 }
-
 /// Cargo stderr summaries duplicating JSON diagnostics ("`pkg` (lib)
 /// generated 2 warnings", rustc's "2 warnings emitted") are not counted.
 pub(crate) fn is_cargo_warning_summary(line: &str) -> bool {
@@ -556,7 +456,6 @@ pub(crate) fn is_cargo_warning_summary(line: &str) -> bool {
     rest.chars().next().is_some_and(|c| c.is_ascii_digit())
         && (rest.ends_with("warning emitted") || rest.ends_with("warnings emitted"))
 }
-
 /// Message of a cargo stderr warning: text after "warning:", with a leading
 /// build-script `"<crate>@<version>:"` prefix stripped (versions churn the
 /// baseline fingerprint otherwise).
@@ -578,27 +477,16 @@ pub(crate) fn cargo_warning_message(line: &str) -> String {
     }
     rest.to_string()
 }
-
-pub(crate) fn json_u32_field(line: &str, field: &str) -> Option<u32> {
-    let pat = format!("\"{field}\":");
-    let idx = line.find(&pat)?;
-    let after = &line[idx + pat.len()..];
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
-
 pub(crate) fn annotation_escape_data(s: &str) -> String {
     s.replace('%', "%25")
         .replace('\r', "%0D")
         .replace('\n', "%0A")
 }
-
 pub(crate) fn annotation_escape_prop(s: &str) -> String {
     annotation_escape_data(s)
         .replace(':', "%3A")
         .replace(',', "%2C")
 }
-
 /// One GitHub Actions workflow command annotating a diagnostic.
 pub(crate) fn github_annotation(
     severity: &str,
@@ -619,14 +507,12 @@ pub(crate) fn github_annotation(
     }
     format!("::{severity}{props}::{}\n", annotation_escape_data(message))
 }
-
 /// 1% easter egg: a crab "eats" the (already clean) build. Purely cosmetic —
 /// the crab never touches files. Disable: RUST_INQUISITOR_NO_CRAB=1,
 /// summon on demand: RUST_INQUISITOR_CRAB=1.
 pub(crate) fn crab_roll(seed: u64) -> bool {
     seed.is_multiple_of(100)
 }
-
 pub(crate) fn crab_seed() -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -634,14 +520,12 @@ pub(crate) fn crab_seed() -> u64 {
         .unwrap_or(0);
     now ^ (u64::from(std::process::id()) << 32) ^ (now >> 17)
 }
-
 /// (first eaten code-line index, how many code lines) for a file.
 /// The crab's portrait, left in place of the devoured lines (and printed
 /// on a successful bite).
 pub(crate) const CRAB_ART: [&str; 3] = ["  \\    //", "   (o)(o)", "  /|    |\\"];
 /// December variant: the crab in its pompom hat (its pompom season).
 pub(crate) const CRAB_ART_XMAS: [&str; 4] = ["      o", "  \\    //", "   (o)(o)", "  /|    |\\"];
-
 /// Month (1-12) from days since the Unix epoch (civil-from-days).
 pub(crate) fn month_from_days(days: i64) -> i64 {
     let z = days + 719_468;
@@ -652,11 +536,9 @@ pub(crate) fn month_from_days(days: i64) -> i64 {
     let mp = (5 * doy + 2) / 153;
     if mp < 10 { mp + 3 } else { mp - 9 }
 }
-
 pub(crate) fn is_december_month(days: i64) -> bool {
     month_from_days(days) == 12
 }
-
 /// The crab dresses up in December.
 pub(crate) fn crab_is_december() -> bool {
     let days = std::time::SystemTime::now()
@@ -665,7 +547,6 @@ pub(crate) fn crab_is_december() -> bool {
         .unwrap_or(0);
     is_december_month(days)
 }
-
 pub(crate) fn crab_art_lines() -> &'static [&'static str] {
     if crab_is_december() {
         &CRAB_ART_XMAS
@@ -673,7 +554,6 @@ pub(crate) fn crab_art_lines() -> &'static [&'static str] {
         &CRAB_ART
     }
 }
-
 /// Lines the crab leaves in place of the eaten ones: its portrait in
 /// comments, the devoured count and the byte-exact restore command.
 pub(crate) fn crab_replacement_lines(count: usize, bak: &Path, path: &Path) -> Vec<String> {
@@ -696,7 +576,6 @@ pub(crate) fn crab_replacement_lines(count: usize, bak: &Path, path: &Path) -> V
     );
     out
 }
-
 pub(crate) fn crab_eat_plan(code_lines: usize, seed: u64) -> Option<(usize, usize)> {
     if code_lines == 0 {
         return None;
@@ -705,13 +584,11 @@ pub(crate) fn crab_eat_plan(code_lines: usize, seed: u64) -> Option<(usize, usiz
     let count = (1 + ((seed >> 32) as usize) % 3).min(code_lines - start);
     Some((start, count))
 }
-
 pub(crate) fn crab_backup_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(".rust-inquisitor-crab.bak");
     PathBuf::from(s)
 }
-
 pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -725,14 +602,12 @@ pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CrabMode {
     Off,
     Forced,
     Roll,
 }
-
 pub(crate) fn crab_mode(cfg: &ProjectConfig) -> CrabMode {
     if env_flag("RUST_INQUISITOR_NO_CRAB") {
         CrabMode::Off
@@ -744,7 +619,6 @@ pub(crate) fn crab_mode(cfg: &ProjectConfig) -> CrabMode {
         CrabMode::Roll
     }
 }
-
 /// Easter egg, ~1% on a passing audit: the crab REALLY eats 1–3 lines of a
 /// random local .rs file — but only after saving a byte-exact backup next
 /// to it and printing the restore command. Files that already have a crab
@@ -838,7 +712,6 @@ pub(crate) fn maybe_crab(manifest_dir: &Path) {
 // ---------- project config (.rust-inquisitor.toml) ----------
 
 // ---------- audit ----------
-
 pub(crate) struct AuditOptions {
     pub(crate) allow_warnings: bool,
     pub(crate) quiet: bool,
@@ -852,7 +725,6 @@ pub(crate) struct AuditOptions {
     /// Stopwatch limit in seconds (None = no limit).
     pub(crate) max_seconds: Option<u64>,
 }
-
 /// One finding of an audit, kept for the loupe (`grep`): what, where, and
 /// whether the baseline already knows it.
 #[derive(Clone)]
@@ -862,20 +734,19 @@ pub(crate) struct AuditFinding {
     pub(crate) line: Option<u32>,
     pub(crate) col: Option<u32>,
     pub(crate) message: String,
+    /// Baseline fingerprint of this finding ("" for errors).
+    pub(crate) fingerprint: String,
     pub(crate) known: bool,
     pub(crate) is_error: bool,
 }
-
 /// True when the elapsed audit time ran past the stopwatch limit.
 pub(crate) fn deadline_exceeded(elapsed_ms: u64, max_seconds: Option<u64>) -> bool {
     max_seconds.is_some_and(|m| elapsed_ms > m.saturating_mul(1000))
 }
-
 /// `12345` ms -> `12.3s` (one decimal digit, no floats).
 pub(crate) fn format_elapsed_ms(ms: u64) -> String {
     format!("{}.{}s", ms / 1000, (ms % 1000) / 100)
 }
-
 pub(crate) struct AuditResult {
     /// Warnings not present in the baseline (these block).
     pub(crate) warnings: usize,
@@ -894,7 +765,6 @@ pub(crate) struct AuditResult {
     /// True when the audit ran past `max_seconds`.
     pub(crate) slow: bool,
 }
-
 /// Panic-police default hunted patterns: (substring, diagnostic code).
 /// These compile perfectly and crash the programme at runtime instead —
 /// the compiler never warns about them. Needles arebuilt with concat! so
@@ -906,7 +776,6 @@ pub(crate) const PANIC_PATTERNS_DEFAULT: [(&str, &str); 5] = [
     (concat!("todo", "!("), "panic-todo"),
     (concat!("unimplemented", "!("), "panic-unimplemented"),
 ];
-
 /// Resolve the effective pattern list: project-configured needles
 /// (`panic_patterns`) replace the defaults wholesale.
 pub(crate) fn panic_patterns_resolved(cfg: &ProjectConfig) -> Vec<(String, String)> {
@@ -921,7 +790,6 @@ pub(crate) fn panic_patterns_resolved(cfg: &ProjectConfig) -> Vec<(String, Strin
             .collect(),
     }
 }
-
 /// One source line → the panicking needles it contains: (needle, code,
 /// 1-based column). Comment-only lines are ignored.
 pub(crate) fn panic_findings_in_line(
@@ -943,7 +811,6 @@ pub(crate) fn panic_findings_in_line(
     }
     out
 }
-
 pub(crate) struct PanicFinding {
     pub(crate) code: String,
     pub(crate) file_rel: String,
@@ -951,7 +818,6 @@ pub(crate) struct PanicFinding {
     pub(crate) col: u32,
     pub(crate) message: String,
 }
-
 /// Scan the package's own sources for `unsafe` blocks: the places where
 /// the programmer switched the compiler's safety checks off. Judged like
 /// panic-police findings when the unsafe ban is on (the default).
@@ -1006,7 +872,6 @@ pub(crate) fn scan_unsafe_blocks(manifest_dir: &Path) -> Vec<PanicFinding> {
     }
     findings
 }
-
 /// Scan the package's own sources (src/, tests/, examples/, benches/) for
 /// panicking calls. `#[cfg(test)]` regions are skipped (test code unwraps
 /// legitimately) — tracked by naive brace counting, a heuristic: braces
@@ -1091,7 +956,6 @@ pub(crate) fn scan_panic_patterns(
     }
     findings
 }
-
 /// Touch (mtime only, no content change) every .rs under the manifest dir
 /// (target/ and .git skipped) — otherwise cargo may return a cached Fresh
 /// result and hide warnings on a repeat audit. The whole tree matters for
@@ -1120,14 +984,12 @@ pub(crate) fn touch_local_sources(manifest_dir: &Path) {
     }
     walk(manifest_dir);
 }
-
 /// Set the file's mtime to now without touching its content (File::set_times, std).
 pub(crate) fn filetime_touch(path: &Path) -> io::Result<()> {
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
     let now = std::time::SystemTime::now();
     f.set_times(std::fs::FileTimes::new().set_modified(now))
 }
-
 pub(crate) struct SarifEntry {
     pub(crate) rule: String,
     pub(crate) level: &'static str,
@@ -1136,7 +998,6 @@ pub(crate) struct SarifEntry {
     pub(crate) line: Option<u32>,
     pub(crate) col: Option<u32>,
 }
-
 pub(crate) fn build_sarif(entries: &[SarifEntry]) -> String {
     let mut rules: Vec<&str> = entries.iter().map(|e| e.rule.as_str()).collect();
     rules.sort_unstable();
@@ -1180,7 +1041,6 @@ pub(crate) fn build_sarif(entries: &[SarifEntry]) -> String {
     out.push_str("]}]}\n");
     out
 }
-
 pub(crate) fn run_audit(
     sub: &str,
     rest: &[String],
@@ -1340,6 +1200,7 @@ pub(crate) fn run_audit(
                     line: json_u32_field(&line, "line_start"),
                     col: json_u32_field(&line, "column_start"),
                     message: msg.lines().next().unwrap_or("").to_string(),
+                    fingerprint: fp.clone(),
                     known,
                     is_error,
                 });
@@ -1433,7 +1294,7 @@ pub(crate) fn run_audit(
                 } else {
                     warnings += 1;
                 }
-                fingerprints.push(fp);
+                fingerprints.push(fp.clone());
                 warning_files.push((String::new(), known));
                 findings.push(AuditFinding {
                     code: String::new(),
@@ -1441,6 +1302,7 @@ pub(crate) fn run_audit(
                     line: None,
                     col: None,
                     message: cmsg.clone(),
+                    fingerprint: fp.clone(),
                     known,
                     is_error: false,
                 });
@@ -1504,7 +1366,7 @@ pub(crate) fn run_audit(
                 } else {
                     warnings += 1;
                 }
-                fingerprints.push(fp);
+                fingerprints.push(fp.clone());
                 warning_files.push((finding.file_rel.clone(), known));
                 findings.push(AuditFinding {
                     code: finding.code.clone(),
@@ -1512,6 +1374,7 @@ pub(crate) fn run_audit(
                     line: Some(finding.line_no),
                     col: Some(finding.col),
                     message: finding.message.clone(),
+                    fingerprint: fp.clone(),
                     known,
                     is_error: false,
                 });
@@ -1576,7 +1439,7 @@ pub(crate) fn run_audit(
                 } else {
                     warnings += 1;
                 }
-                fingerprints.push(fp);
+                fingerprints.push(fp.clone());
                 warning_files.push((finding.file_rel.clone(), known));
                 findings.push(AuditFinding {
                     code: finding.code.clone(),
@@ -1584,6 +1447,7 @@ pub(crate) fn run_audit(
                     line: Some(finding.line_no),
                     col: Some(finding.col),
                     message: finding.message.clone(),
+                    fingerprint: fp.clone(),
                     known,
                     is_error: false,
                 });
@@ -1659,7 +1523,6 @@ pub(crate) fn run_audit(
         slow,
     }
 }
-
 pub(crate) fn exec_cargo(args: &[String], cargo_cmd: &Path) -> i32 {
     match Command::new(cargo_cmd).args(args).status() {
         Ok(status) => status.code().unwrap_or(EXIT_FATAL),

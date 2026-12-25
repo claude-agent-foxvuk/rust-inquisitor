@@ -44,6 +44,13 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 ## What's new in 0.2.x
 
+- **0.4.0 — autopsy & the interrogator.** 🧬 `autopsy` folds identical
+  findings into counted groups (root causes first) so cascades read as one
+  line; 🕵️ `interrogate` asks each blocking warning group's fate — axe,
+  baseline, or skip — then executes the verdicts once. Internally the old
+  3800-line `helper.rs` is now split into focused modules (`lang`, `help`,
+  `config`, `diag`, `setup`, `cmd_fix`, `cmd_inspect`, `cmd_run`,
+  `cmd_judge`); behaviour unchanged.
 - **0.3.1 — four small knives.** 🔍 `grep` (the loupe) shows only the
   findings you name — by lint code, file or word; 📦 `customs` blocks on
   duplicate dependency versions; ⏱️ `--max-seconds` times the audit and
