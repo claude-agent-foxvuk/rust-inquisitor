@@ -558,7 +558,7 @@ pub(crate) fn is_cargo_warning_summary(line: &str) -> bool {
 }
 
 /// Message of a cargo stderr warning: text after "warning:", with a leading
-/// build-script "<crate>@<version>:" prefix stripped (versions churn the
+/// build-script `"<crate>@<version>:"` prefix stripped (versions churn the
 /// baseline fingerprint otherwise).
 pub(crate) fn cargo_warning_message(line: &str) -> String {
     let rest = line

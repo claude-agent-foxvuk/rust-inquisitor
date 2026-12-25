@@ -29,7 +29,7 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 | What | Version | Why |
 |---|---|---|
-| Development Rust toolchain | **1.100.1** (2026-11-27), pinned in `rust-toolchain.toml` | Latest stable; releases every 6 weeks, next is 1.101.0 on 2026-12-24. To move the pin, edit only `channel` |
+| Development Rust toolchain | **1.101.0** (2026-12-24), pinned in `rust-toolchain.toml` | Latest stable; releases every 6 weeks, next is 1.102.0 in early February 2027. To move the pin, edit only `channel` |
 | Edition | **2024** | The newest so far (stable since 1.85); no successor has been announced |
 | `rust-version` (MSRV) | **1.88** | The minimum the code actually needs (let-chains). This is a compatibility floor, not the development version: newer compilers work too |
 | Dependencies | **0** | Nothing to go stale: builds offline |
