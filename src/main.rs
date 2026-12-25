@@ -55,6 +55,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let mut strict = false;
     let mut github = false;
     let mut profile: Option<String> = None;
+    let mut max_seconds: Option<u64> = env_max_seconds();
     let mut sarif: Option<PathBuf> = match env::var("RUST_INQUISITOR_SARIF") {
         Ok(v) if v == "1" => Some(PathBuf::from("rust-inquisitor.sarif")),
         Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
@@ -95,6 +96,28 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 } else {
                     eprintln!("[rust-inquisitor] usage: --profile mercy|normal|cruel");
                     return EXIT_BLOCKED_WARNINGS;
+                }
+            }
+            "--max-seconds" => match argv.get(i + 1).and_then(|v| v.parse::<u64>().ok()) {
+                Some(v) => {
+                    max_seconds = Some(v);
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("[rust-inquisitor] usage: --max-seconds <seconds>");
+                    return EXIT_BLOCKED_WARNINGS;
+                }
+            },
+            _ if argv[i].starts_with("--max-seconds=") => {
+                match argv[i]["--max-seconds=".len()..].parse::<u64>() {
+                    Ok(v) => {
+                        max_seconds = Some(v);
+                        i += 1;
+                    }
+                    Err(_) => {
+                        eprintln!("[rust-inquisitor] usage: --max-seconds <seconds>");
+                        return EXIT_BLOCKED_WARNINGS;
+                    }
                 }
             }
             "--sarif" => {
@@ -175,6 +198,12 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     if sub == "sniff" && !is_shim {
         return sniff_command();
     }
+    if sub == "grep" && !is_shim {
+        return grep_command(&rest, cargo_cmd, allow_warnings, github);
+    }
+    if sub == "customs" && !is_shim {
+        return customs_command(&rest, cargo_cmd);
+    }
 
     // Non-compiler commands skip the audit and pass straight through.
     if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
@@ -223,6 +252,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             sarif,
             no_unsafe,
             panic_override,
+            max_seconds,
         },
         cargo_cmd,
         baseline.as_ref(),
@@ -344,6 +374,52 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
         }
         fire_on_fail_hook();
         return audit.exit_code;
+    }
+
+    // ⏱️ Stopwatch: an audit that dawdles past the limit blocks too —
+    // slow is a sin of its own. (Errors and blocking warnings above
+    // still outrank it.)
+    if audit.slow {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] ⏱️ STOPWATCH: audit took {} — over the {}s limit. Too slow is a sin too. Build blocked.",
+                    format_elapsed_ms(audit.elapsed_ms),
+                    max_seconds.unwrap_or(0)
+                ),
+                &format!(
+                    "[rust-inquisitor] ⏱️ СЕКУНДОМЕР: аудит занял {} — дольше лимита {}с. Медлительность — тоже грех. Сборка заблокирована.",
+                    format_elapsed_ms(audit.elapsed_ms),
+                    max_seconds.unwrap_or(0)
+                )
+            )
+        );
+        print_compass(
+            &manifest_dir,
+            audit.errors,
+            audit.warnings,
+            audit.known_warnings,
+        );
+        fire_on_fail_hook();
+        return EXIT_BLOCKED_WARNINGS;
+    }
+    if max_seconds.is_some() {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] ⏱️ stopwatch: audit took {} (limit {}s) — within limits.",
+                    format_elapsed_ms(audit.elapsed_ms),
+                    max_seconds.unwrap_or(0)
+                ),
+                &format!(
+                    "[rust-inquisitor] ⏱️ секундомер: аудит занял {} (лимит {}с) — в пределах.",
+                    format_elapsed_ms(audit.elapsed_ms),
+                    max_seconds.unwrap_or(0)
+                )
+            )
+        );
     }
 
     if audit.warnings > 0 && ratchet_allows && !allow_warnings {
@@ -1018,6 +1094,68 @@ mod tests {
         assert_eq!(heat_bar(5, 5).chars().count(), 24);
         assert_eq!(heat_bar(1, 5).chars().count(), 5);
         assert!(heat_bar(1, 100).chars().count() >= 1);
+    }
+
+    #[test]
+    fn loupe_customs_and_stopwatch_helpers() {
+        let f = AuditFinding {
+            code: "unused_variables".to_string(),
+            file: "src/main.rs".to_string(),
+            line: Some(2),
+            col: Some(9),
+            message: "unused variable: `x`".to_string(),
+            known: false,
+            is_error: false,
+        };
+        assert!(grep_finding_matches(&f, "unused", &[], ""));
+        assert!(grep_finding_matches(&f, "UNUSED_VAR", &[], ""));
+        assert!(grep_finding_matches(&f, "", &["unused".to_string()], ""));
+        assert!(grep_finding_matches(&f, "", &[], "main.rs"));
+        assert!(grep_finding_matches(&f, "variable: `x`", &[], ""));
+        assert!(!grep_finding_matches(&f, "deprecated", &[], ""));
+        assert!(!grep_finding_matches(
+            &f,
+            "unused",
+            &["deprecated".to_string()],
+            ""
+        ));
+        assert!(!grep_finding_matches(&f, "", &[], "other.rs"));
+
+        let meta = r#"{"packages":[{"name":"foo","version":"1.0.0","dependencies":[{"name":"bar","version":"9.9.9"}]},{"name":"foo","version":"2.0.0"},{"name":"bar","version":"0.3.0"}],"resolve":null}"#;
+        let pkgs = parse_metadata_packages(meta);
+        assert_eq!(
+            pkgs,
+            vec![
+                ("foo".to_string(), "1.0.0".to_string()),
+                ("foo".to_string(), "2.0.0".to_string()),
+                ("bar".to_string(), "0.3.0".to_string()),
+            ]
+        );
+        assert_eq!(
+            duplicate_packages(&pkgs),
+            vec![(
+                "foo".to_string(),
+                vec!["1.0.0".to_string(), "2.0.0".to_string()]
+            )]
+        );
+        assert!(duplicate_packages(&[("a".to_string(), "1".to_string())]).is_empty());
+        assert!(parse_metadata_packages("{}").is_empty());
+
+        assert!(deadline_exceeded(10_001, Some(10)));
+        assert!(!deadline_exceeded(10_000, Some(10)));
+        assert!(!deadline_exceeded(999_999, None));
+        assert_eq!(format_elapsed_ms(0), "0.0s");
+        assert_eq!(format_elapsed_ms(12_345), "12.3s");
+        assert_eq!(format_elapsed_ms(999), "0.9s");
+
+        for sh in ["bash", "zsh", "fish", "powershell"] {
+            assert!(
+                completion_script(sh).is_some_and(|s| s.contains("customs")
+                    && s.contains("grep")
+                    && s.contains("max-seconds")),
+                "{sh}"
+            );
+        }
     }
 
     #[test]

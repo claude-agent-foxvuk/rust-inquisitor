@@ -111,6 +111,7 @@ Usage:
   rust-inquisitor --github <cargo-command> [...]          # GitHub Actions annotations (::error/::warning)
   rust-inquisitor --sarif[=path] <cargo-command> [...]    # write a SARIF 2.1.0 report
   rust-inquisitor --profile mercy|normal|cruel <cargo-command> [...]  # how picky to be (cruel: strict + panic police + unsafe ban)
+  rust-inquisitor --max-seconds 10 <cargo-command> [...]        # ⏱️ stopwatch: an audit slower than the limit blocks
 
 Passive modes (nothing to launch):
   1) Globally, via cargo config (recommended):
@@ -148,6 +149,9 @@ Passive setup built into the binary (no scripts needed):
   rust-inquisitor carpet                            # 📏 lift the carpet: every #[allow] hiding warnings
   rust-inquisitor file <path>                       # 🗡️ audit one file only
   rust-inquisitor sniff                           # 👃 radio intercept: escalate foreign cargo output from stdin
+  rust-inquisitor grep <query> [--code LINT] [--file PATH] [--clippy]  # 🔍 loupe: only the findings you name
+  rust-inquisitor customs                         # 📦 same package in several versions at once
+  rust-inquisitor fix --dry-run                   # 🪚 axe blindfolded: count the fixes, change nothing
   rust-inquisitor baseline --prune                   # drop fingerprints of fixed warnings
 
 Project config (.rust-inquisitor.toml, searched upward): strict, allow_warnings,
@@ -173,6 +177,7 @@ Environment variables:
   RUST_INQUISITOR_NO_UNSAFE=1        disable the default unsafe ban
   RUST_INQUISITOR_ON_FAIL=cmd        run a hook command when the verdict blocks
   RUST_INQUISITOR_BASELINE_EXPIRES=YYYY-MM-DD  baseline amnesty deadline (or <baseline>.expires file)
+  RUST_INQUISITOR_MAX_SECONDS=10     stopwatch limit for the audit (same as --max-seconds)
   RUST_INQUISITOR_BASELINE=path        baseline file (default: <workspace-root>/.rust-inquisitor-baseline)
 
 How it works: audit-first — `cargo check/clippy --message-format=json` runs first,
@@ -193,6 +198,7 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor --github <cargo-команда> [...]          # аннотации GitHub Actions (::error/::warning)
   rust-inquisitor --sarif[=path] <cargo-команда> [...]    # писать SARIF 2.1.0 отчёт
   rust-inquisitor --profile mercy|normal|cruel <cargo-команда> [...]  # насколько придираться (cruel: strict + полиция паники + запрет unsafe)
+  rust-inquisitor --max-seconds 10 <cargo-команда> [...]        # ⏱️ секундомер: аудит дольше лимита блокирует
 
 Пассивные режимы (ничего запускать не надо):
   1) Глобально, через конфиг cargo (рекомендуется):
@@ -230,6 +236,9 @@ rust-inquisitor:    error (блокирует!)   / fatal error
   rust-inquisitor carpet                            # 📏 под ковёр: все #[allow], прячущие предупреждения
   rust-inquisitor file <path>                       # 🗡️ аудит только одного файла
   rust-inquisitor sniff                           # 👃 радиоперехват: эскалация чужого вывода cargo из stdin
+  rust-inquisitor grep <запрос> [--code LINT] [--file PATH] [--clippy]  # 🔍 лупа: только названные находки
+  rust-inquisitor customs                         # 📦 один пакет сразу в нескольких версиях
+  rust-inquisitor fix --dry-run                   # 🪚 секира вслепую: посчитать фиксы, ничего не менять
   rust-inquisitor baseline --prune                   # убрать отпечатки исправленных варнингов
 
 Конфиг проекта (.rust-inquisitor.toml, поиск вверх): strict, allow_warnings,
@@ -255,6 +264,7 @@ baseline, crab, github, panic_police, panic_patterns, no_unsafe. Приорит�
   RUST_INQUISITOR_NO_UNSAFE=1        отключить запрет unsafe (по умолчанию включён)
   RUST_INQUISITOR_ON_FAIL=cmd        выполнить команду-хук при блокирующем вердикте
   RUST_INQUISITOR_BASELINE_EXPIRES=YYYY-MM-DD  дедлайн амнистии baseline (или файл <baseline>.expires)
+  RUST_INQUISITOR_MAX_SECONDS=10     лимит секундомера аудита (как --max-seconds)
   RUST_INQUISITOR_BASELINE=path        файл baseline (по умолчанию: <корень workspace>/.rust-inquisitor-baseline)
 
 Работает аудитом: сперва `cargo check/clippy --message-format=json`,
@@ -264,6 +274,15 @@ baseline, crab, github, panic_police, panic_patterns, no_unsafe. Приорит�
 
 pub(crate) fn print_help() {
     eprintln!("{}", pick(HELP_EN, HELP_RU));
+}
+
+/// Stopwatch limit from the environment (`RUST_INQUISITOR_MAX_SECONDS`).
+pub(crate) fn env_max_seconds() -> Option<u64> {
+    env::var("RUST_INQUISITOR_MAX_SECONDS")
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 pub(crate) fn env_flag(name: &str) -> bool {
@@ -1684,6 +1703,7 @@ pub(crate) fn kraken_command(
             sarif: if idx == 0 { sarif.clone() } else { None },
             no_unsafe: true,
             panic_override: None,
+            max_seconds: None,
         };
         let (label_en, label_ru) = match *sub {
             "check" => (
@@ -1820,6 +1840,42 @@ fn axe_pass(cargo_cmd: &Path, sub: &str, forward: &[String]) -> (Vec<String>, us
     }
 }
 
+/// Byte-exact snapshot of every `.rs` file under `root` (`target/` and
+/// `.git/` skipped) — the blindfold for the axe's dry-run.
+fn snapshot_rs_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if name != "target" && name != ".git" {
+                    dirs.push(path);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                out.push((path, bytes));
+            }
+        }
+    }
+    out
+}
+
+/// Put a dry-run snapshot back, byte for byte.
+fn restore_rs_snapshot(snapshot: &[(PathBuf, Vec<u8>)]) {
+    for (path, bytes) in snapshot {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
 /// `rust-inquisitor fix` — 🪓 the axe: apply machine-applicable fixes
 /// (`cargo fix` + `cargo clippy --fix`), then re-audit (strict clippy) and
 /// report what was cut. Anything without a machine fix stays for hands.
@@ -1834,6 +1890,7 @@ pub(crate) fn fix_command(
     let (_, pcfg) = load_project_config(&manifest_dir);
     let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
     let github = resolve_github(github_cli, &pcfg);
+    let dry_run = rest.iter().any(|a| a == "--dry-run");
     // Forward `--manifest-path` to the axe passes and the final audit.
     let mut forward: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -1856,6 +1913,13 @@ pub(crate) fn fix_command(
             "🪓 секира: замахиваюсь (cargo fix + clippy --fix)…"
         )
     );
+    // 🪚 Dry-run: snapshot first — the swing below is real, and the restore
+    // right after it puts every byte back. The count is the true one.
+    let snapshot = if dry_run {
+        snapshot_rs_tree(&manifest_dir)
+    } else {
+        Vec::new()
+    };
     let (mut all_files, mut fixes) = axe_pass(cargo_cmd, "fix", &forward);
     let (files2, fixes2) = axe_pass(cargo_cmd, "clippy", &forward);
     fixes += fixes2;
@@ -1863,6 +1927,23 @@ pub(crate) fn fix_command(
         if !all_files.contains(&f) {
             all_files.push(f);
         }
+    }
+    if dry_run {
+        restore_rs_snapshot(&snapshot);
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "🪚 axe --dry-run: would apply {fixes} fix(es) in {} file(s) — nothing was changed. Run `rust-inquisitor fix` to swing for real.",
+                    all_files.len()
+                ),
+                &format!(
+                    "🪚 секира вслепую: применилось бы исправлений: {fixes} в файлах: {} — ничего не изменено. Запусти `rust-inquisitor fix` для настоящего удара.",
+                    all_files.len()
+                )
+            )
+        );
+        return 0;
     }
     eprintln!(
         "{}",
@@ -1890,6 +1971,7 @@ pub(crate) fn fix_command(
         sarif,
         no_unsafe: true,
         panic_override: None,
+        max_seconds: None,
     };
     let r = run_audit("clippy", &forward, &opts, cargo_cmd, baseline.as_ref());
     if r.errors > 0 {
@@ -1986,6 +2068,7 @@ pub(crate) fn ratchet_command(rest: &[String], cargo_cmd: &Path) -> i32 {
         sarif: None,
         no_unsafe: true,
         panic_override: None,
+        max_seconds: None,
     };
     let r = run_audit("check", &audit_args, &opts, cargo_cmd, baseline.as_ref());
     let ceiling = load_ratchet(&path);
@@ -2174,6 +2257,7 @@ pub(crate) fn map_command(
         sarif: None,
         no_unsafe: true,
         panic_override: None,
+        max_seconds: None,
     };
     let r = run_audit("check", rest, &opts, cargo_cmd, baseline.as_ref());
     let rows = aggregate_sins(&r.warning_files);
@@ -2245,6 +2329,396 @@ pub(crate) fn map_command(
         return EXIT_FATAL;
     }
     0
+}
+
+/// Does a finding pass the loupe's filters? The query matches code, file or
+/// message (case-insensitive substring); the code filter and the file
+/// filter must match on top of that.
+pub(crate) fn grep_finding_matches(
+    f: &AuditFinding,
+    query: &str,
+    codes: &[String],
+    file_filter: &str,
+) -> bool {
+    if !file_filter.is_empty() && !path_matches(&f.file, file_filter) {
+        return false;
+    }
+    if !codes.is_empty()
+        && !codes.iter().any(|c| {
+            f.code
+                .to_ascii_lowercase()
+                .contains(&c.to_ascii_lowercase())
+        })
+    {
+        return false;
+    }
+    if query.is_empty() {
+        return true;
+    }
+    let q = query.to_ascii_lowercase();
+    f.code.to_ascii_lowercase().contains(&q)
+        || f.file.to_ascii_lowercase().contains(&q)
+        || f.message.to_ascii_lowercase().contains(&q)
+}
+
+/// `rust-inquisitor grep <query> [--code LINT]... [--file PATH] [--clippy]`
+/// — 🔍 the loupe: one quiet audit, but only the findings you named are
+/// shown (by lint code, by file, or by a word in the message). Matched
+/// unknown warnings block (exit 2); baseline-known ones are marked;
+/// project errors stay fatal (101) whatever the lens.
+pub(crate) fn grep_command(
+    rest: &[String],
+    cargo_cmd: &Path,
+    allow_cli: bool,
+    github_cli: bool,
+) -> i32 {
+    let mut query = String::new();
+    let mut codes: Vec<String> = Vec::new();
+    let mut file_filter = String::new();
+    let mut clippy = false;
+    let mut audit_args: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        let a = &rest[i];
+        if a == "--code" || a == "--file" {
+            let Some(v) = rest.get(i + 1) else {
+                eprintln!(
+                    "{}",
+                    pick(
+                        "[rust-inquisitor] 🔍 usage: rust-inquisitor grep <query> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
+                        "[rust-inquisitor] 🔍 использование: rust-inquisitor grep <запрос> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
+                    )
+                );
+                return EXIT_BLOCKED_WARNINGS;
+            };
+            if a == "--code" {
+                codes.push(v.clone());
+            } else {
+                file_filter = v.clone();
+            }
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--code=") {
+            codes.push(v.to_string());
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--file=") {
+            file_filter = v.to_string();
+            i += 1;
+        } else if a == "--manifest-path" {
+            audit_args.push(a.clone());
+            if let Some(v) = rest.get(i + 1) {
+                audit_args.push(v.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if a == "--clippy" {
+            clippy = true;
+            i += 1;
+        } else if a.starts_with('-') {
+            audit_args.push(a.clone());
+            i += 1;
+        } else if query.is_empty() {
+            query = a.clone();
+            i += 1;
+        } else {
+            query.push(' ');
+            query.push_str(a);
+            i += 1;
+        }
+    }
+    if query.is_empty() && codes.is_empty() && file_filter.is_empty() {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 🔍 usage: rust-inquisitor grep <query> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
+                "[rust-inquisitor] 🔍 использование: rust-inquisitor grep <запрос> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
+            )
+        );
+        return EXIT_BLOCKED_WARNINGS;
+    }
+    let manifest_dir = find_manifest_dir(&audit_args);
+    let (_, pcfg) = load_project_config(&manifest_dir);
+    let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
+    let github = resolve_github(github_cli, &pcfg);
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    let opts = AuditOptions {
+        allow_warnings,
+        quiet: true,
+        strict: resolve_strict(false, &pcfg),
+        github,
+        sarif: None,
+        no_unsafe: true,
+        panic_override: None,
+        max_seconds: None,
+    };
+    let r = run_audit(
+        if clippy { "clippy" } else { "check" },
+        &audit_args,
+        &opts,
+        cargo_cmd,
+        baseline.as_ref(),
+    );
+    let matched: Vec<&AuditFinding> = r
+        .findings
+        .iter()
+        .filter(|f| grep_finding_matches(f, &query, &codes, &file_filter))
+        .collect();
+    if matched.is_empty() {
+        if r.errors > 0 {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🔍 loupe: no matches — but the project has {} error(s). Fatal regardless.",
+                        r.errors
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🔍 лупа: совпадений нет — но в проекте ошибок: {}. Фатально в любом случае.",
+                        r.errors
+                    )
+                )
+            );
+            return EXIT_FATAL;
+        }
+        if r.exit_code != 0 {
+            return r.exit_code;
+        }
+        eprintln!(
+            "{}",
+            pick(
+                "🔍 loupe: nothing found — clean under the lens.",
+                "🔍 лупа: ничего не найдено — под линзой чисто.",
+            )
+        );
+        return 0;
+    }
+    let mut blocking = 0usize;
+    for f in &matched {
+        if !f.is_error && !f.known {
+            blocking += 1;
+        }
+        let shown_file = if f.file.is_empty() {
+            "(cargo)"
+        } else {
+            f.file.as_str()
+        };
+        let loc = match (f.line, f.col) {
+            (Some(l), Some(c)) => format!("{shown_file}:{l}:{c}"),
+            (Some(l), None) => format!("{shown_file}:{l}"),
+            _ => shown_file.to_string(),
+        };
+        let code = if f.code.is_empty() {
+            "-"
+        } else {
+            f.code.as_str()
+        };
+        let level = if f.is_error {
+            "fatal error"
+        } else if f.known || allow_warnings {
+            "warning"
+        } else {
+            "error"
+        };
+        let tag = if f.known { " [known]" } else { "" };
+        eprintln!("{level} [{code}] {loc} {}{tag}", f.message);
+    }
+    eprintln!(
+        "{}",
+        pick(
+            &format!(
+                "[rust-inquisitor] 🔍 loupe: {} matching finding(s), {} blocking.",
+                matched.len(),
+                blocking
+            ),
+            &format!(
+                "[rust-inquisitor] 🔍 лупа: совпадений: {}, блокирующих: {}.",
+                matched.len(),
+                blocking
+            )
+        )
+    );
+    if r.errors > 0 {
+        return EXIT_FATAL;
+    }
+    if blocking > 0 && !allow_warnings {
+        return EXIT_BLOCKED_WARNINGS;
+    }
+    0
+}
+
+/// Parse `cargo metadata` JSON into (name, version) package pairs, scanning
+/// the top-level objects of the "packages" array (zero dependencies, so no
+/// JSON parser — just brace counting outside strings).
+pub(crate) fn parse_metadata_packages(json: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(start) = json.find("\"packages\":[") else {
+        return out;
+    };
+    let bytes = json.as_bytes();
+    let mut i = start + "\"packages\":[".len();
+    let mut depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                if depth == 0
+                    && let Some(s) = obj_start.take()
+                {
+                    let obj = &json[s..=i];
+                    if let (Some(n), Some(v)) = (
+                        json_string_field(obj, "name"),
+                        json_string_field(obj, "version"),
+                    ) {
+                        out.push((n, v));
+                    }
+                }
+            }
+            b']' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Packages present in more than one distinct version: (name, versions),
+/// sorted by name, versions sorted.
+pub(crate) fn duplicate_packages(packages: &[(String, String)]) -> Vec<(String, Vec<String>)> {
+    let mut by_name: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (name, version) in packages {
+        let versions = by_name.entry(name.clone()).or_default();
+        if !versions.contains(version) {
+            versions.push(version.clone());
+        }
+    }
+    let mut out = Vec::new();
+    for (name, mut versions) in by_name {
+        if versions.len() > 1 {
+            versions.sort();
+            out.push((name, versions));
+        }
+    }
+    out
+}
+
+/// `rust-inquisitor customs` — 📦 the border post: `cargo metadata` is
+/// scanned for packages living in several versions at once. Any duplicate
+/// is a sin: listed, and the build blocks (exit 2).
+pub(crate) fn customs_command(rest: &[String], cargo_cmd: &Path) -> i32 {
+    let mut cmd = Command::new(cargo_cmd);
+    cmd.arg("metadata")
+        .arg("--format-version")
+        .arg("1")
+        .args(rest)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!("[rust-inquisitor] 📦 customs: failed to launch cargo metadata: {e}"),
+                    &format!("[rust-inquisitor] 📦 таможня: не смог запустить cargo metadata: {e}")
+                )
+            );
+            return EXIT_FATAL;
+        }
+    };
+    if !out.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 📦 customs: cargo metadata failed.",
+                "[rust-inquisitor] 📦 таможня: cargo metadata завершился с ошибкой.",
+            )
+        );
+        return EXIT_FATAL;
+    }
+    let json = String::from_utf8_lossy(&out.stdout).into_owned();
+    let packages = parse_metadata_packages(&json);
+    if packages.is_empty() {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 📦 customs: no packages found in metadata.",
+                "[rust-inquisitor] 📦 таможня: в metadata пакетов не найдено.",
+            )
+        );
+        return EXIT_FATAL;
+    }
+    let dups = duplicate_packages(&packages);
+    if dups.is_empty() {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 📦 customs: {} package(s), no duplicate versions. The border is clean.",
+                    packages.len()
+                ),
+                &format!(
+                    "[rust-inquisitor] 📦 таможня: пакетов: {}, дублей версий нет. Граница чиста.",
+                    packages.len()
+                )
+            )
+        );
+        return 0;
+    }
+    eprintln!(
+        "{}",
+        pick(
+            "📦 customs: the same package in several versions at once:",
+            "📦 таможня: один и тот же пакет сразу в нескольких версиях:",
+        )
+    );
+    for (name, versions) in &dups {
+        eprintln!("  {name}: {}", versions.join(", "));
+    }
+    eprintln!(
+        "{}",
+        pick(
+            &format!(
+                "[rust-inquisitor] 📦 customs: {} package(s) duplicated — blocked. Pin one version.",
+                dups.len()
+            ),
+            &format!(
+                "[rust-inquisitor] 📦 таможня: пакетов-дублей: {} — заблокировано. Оставь одну версию.",
+                dups.len()
+            )
+        )
+    );
+    EXIT_BLOCKED_WARNINGS
 }
 
 /// Parse a `YYYY-MM-DD` date.
@@ -2463,6 +2937,7 @@ pub(crate) fn file_command(
         sarif: None,
         no_unsafe: true,
         panic_override: None,
+        max_seconds: None,
     };
     let r = run_audit("check", &audit_args, &opts, cargo_cmd, baseline.as_ref());
     let mine: Vec<(String, bool)> = r
@@ -3062,7 +3537,7 @@ pub(crate) const COMP_BASH: &str = r##"_rust_inquisitor() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map carpet file sniff --allow-warnings --strict --github --sarif --help --version"
+    local subs="build check clippy test run bench nextest doc fmt install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map carpet file sniff grep customs --allow-warnings --strict --github --sarif --max-seconds --help --version"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$subs" -- "$cur") )
         return
@@ -3102,10 +3577,13 @@ _rust_inquisitor() {
     'carpet:list #[allow] hiding places'
     'file:audit one file only'
     'sniff:escalate foreign cargo output from stdin'
+    'grep:show only the findings you name'
+    'customs:duplicate dependency versions'
     '--allow-warnings:forgive warnings'
     '--strict:strict audit (all targets, pedantic, force-warn)'
     '--github:GitHub Actions annotations'
     '--sarif:write SARIF report'
+    '--max-seconds:audit stopwatch limit (seconds)'
     '--help:show help'
     '--version:show version'
   )
@@ -3114,20 +3592,21 @@ _rust_inquisitor() {
 _rust_inquisitor "$@"
 "##;
 
-pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map carpet file sniff"
+pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map carpet file sniff grep customs"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from install-passive uninstall-passive" -l mode -r -f -a "wrapper shim both"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
 complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
 complete -c rust-inquisitor -l strict -f -d "Strict audit (all targets, pedantic, force-warn)"
 complete -c rust-inquisitor -l github -f -d "GitHub Actions annotations"
 complete -c rust-inquisitor -l sarif -f -d "Write SARIF report"
+complete -c rust-inquisitor -l max-seconds -r -d "Audit stopwatch limit (seconds)"
 complete -c rust-inquisitor -l manifest-path -rF -d "Path to Cargo.toml"
 complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary"
 "##;
 
 pub(crate) const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','fix','ratchet','map','carpet','file','sniff','--allow-warnings','--strict','--github','--sarif','--help','--version')
+    $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','fix','ratchet','map','carpet','file','sniff','grep','customs','--allow-warnings','--strict','--github','--sarif','--max-seconds','--help','--version')
     $subs -like "$wordToComplete*" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
@@ -3201,6 +3680,7 @@ pub(crate) fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
             sarif,
             no_unsafe: true,
             panic_override: None,
+            max_seconds: None,
         },
         cargo_cmd,
         None,

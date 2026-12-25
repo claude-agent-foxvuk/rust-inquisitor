@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-25
+
+### Added
+
+- 🔍 `grep <query> [--code LINT] [--file PATH] [--clippy]`: the loupe — one quiet audit, only the findings you named (by lint code, file or word in the message), baseline-known ones marked [known]; matched unknown warnings block (exit 2), project errors stay fatal (101).
+- 📦 `customs`: scans `cargo metadata` for packages present in two different versions at once, lists every duplicate and blocks (exit 2).
+- ⏱️ `--max-seconds N` (or `RUST_INQUISITOR_MAX_SECONDS=N`): a stopwatch on the audit — slower than the limit blocks (exit 2) with the elapsed time shown; within the limit the time is printed too.
+- 🪚 `fix --dry-run`: the axe swings blindfolded — sources are snapshotted byte-exact, the real fixes run to count them, then every byte is restored; reports how many fixes are available and changes nothing.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

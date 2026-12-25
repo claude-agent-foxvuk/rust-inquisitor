@@ -44,6 +44,11 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 ## What's new in 0.2.x
 
+- **0.3.1 — four small knives.** 🔍 `grep` (the loupe) shows only the
+  findings you name — by lint code, file or word; 📦 `customs` blocks on
+  duplicate dependency versions; ⏱️ `--max-seconds` times the audit and
+  blocks when it dawdles; 🪚 `fix --dry-run` counts the available autofixes
+  and changes nothing.
 - **0.3.0 — the compiler gets pickier everywhere.** 🚫 `unsafe` blocks now
   count as warnings **by default** (off with `no_unsafe = false` in config
   or `RUST_INQUISITOR_NO_UNSAFE=1`); 🎭 `--profile mercy|normal|cruel` sets

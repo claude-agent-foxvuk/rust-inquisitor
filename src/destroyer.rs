@@ -849,6 +849,31 @@ pub(crate) struct AuditOptions {
     pub(crate) no_unsafe: bool,
     /// Profile override for the panic police (mercy/cruel), if any.
     pub(crate) panic_override: Option<bool>,
+    /// Stopwatch limit in seconds (None = no limit).
+    pub(crate) max_seconds: Option<u64>,
+}
+
+/// One finding of an audit, kept for the loupe (`grep`): what, where, and
+/// whether the baseline already knows it.
+#[derive(Clone)]
+pub(crate) struct AuditFinding {
+    pub(crate) code: String,
+    pub(crate) file: String,
+    pub(crate) line: Option<u32>,
+    pub(crate) col: Option<u32>,
+    pub(crate) message: String,
+    pub(crate) known: bool,
+    pub(crate) is_error: bool,
+}
+
+/// True when the elapsed audit time ran past the stopwatch limit.
+pub(crate) fn deadline_exceeded(elapsed_ms: u64, max_seconds: Option<u64>) -> bool {
+    max_seconds.is_some_and(|m| elapsed_ms > m.saturating_mul(1000))
+}
+
+/// `12345` ms -> `12.3s` (one decimal digit, no floats).
+pub(crate) fn format_elapsed_ms(ms: u64) -> String {
+    format!("{}.{}s", ms / 1000, (ms % 1000) / 100)
 }
 
 pub(crate) struct AuditResult {
@@ -862,6 +887,12 @@ pub(crate) struct AuditResult {
     pub(crate) fingerprints: Vec<String>,
     /// (file, known) for every warning seen (the map of sins aggregates these).
     pub(crate) warning_files: Vec<(String, bool)>,
+    /// Every finding with code/file/line/message (the loupe's quarry).
+    pub(crate) findings: Vec<AuditFinding>,
+    /// Audit wall-clock time in milliseconds (the stopwatch).
+    pub(crate) elapsed_ms: u64,
+    /// True when the audit ran past `max_seconds`.
+    pub(crate) slow: bool,
 }
 
 /// Panic-police default hunted patterns: (substring, diagnostic code).
@@ -1157,6 +1188,7 @@ pub(crate) fn run_audit(
     cargo_cmd: &Path,
     baseline: Option<&std::collections::HashSet<String>>,
 ) -> AuditResult {
+    let started = std::time::Instant::now();
     let (audit_sub, audit_args) = build_audit_args(sub, rest, opts.strict);
 
     if !env_flag("RUST_INQUISITOR_NO_TOUCH") {
@@ -1206,6 +1238,9 @@ pub(crate) fn run_audit(
                 exit_code: EXIT_FATAL,
                 fingerprints: Vec::new(),
                 warning_files: Vec::new(),
+                findings: Vec::new(),
+                elapsed_ms: 0,
+                slow: false,
             };
         }
     };
@@ -1220,6 +1255,9 @@ pub(crate) fn run_audit(
                 exit_code: EXIT_FATAL,
                 fingerprints: Vec::new(),
                 warning_files: Vec::new(),
+                findings: Vec::new(),
+                elapsed_ms: 0,
+                slow: false,
             };
         }
     };
@@ -1236,6 +1274,7 @@ pub(crate) fn run_audit(
     let mut errors = 0usize;
     let mut fingerprints: Vec<String> = Vec::new();
     let mut warning_files: Vec<(String, bool)> = Vec::new();
+    let mut findings: Vec<AuditFinding> = Vec::new();
     let mut seen_fingerprints: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Diagnostics are buffered: stderr ("Checking…") is printed first, like cargo.
@@ -1295,6 +1334,15 @@ pub(crate) fn run_audit(
             // harness): an identical repeated diagnostic counts once.
             if seen_texts.insert(text.clone()) {
                 diagnostics.push(text);
+                findings.push(AuditFinding {
+                    code: diagnostic_code(&line),
+                    file: file_name.clone(),
+                    line: json_u32_field(&line, "line_start"),
+                    col: json_u32_field(&line, "column_start"),
+                    message: msg.lines().next().unwrap_or("").to_string(),
+                    known,
+                    is_error,
+                });
                 if opts.github {
                     let severity = if is_error || !effective_allow {
                         "error"
@@ -1360,6 +1408,9 @@ pub(crate) fn run_audit(
                 exit_code: EXIT_FATAL,
                 fingerprints,
                 warning_files,
+                findings,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                slow: false,
             };
         }
     };
@@ -1384,6 +1435,15 @@ pub(crate) fn run_audit(
                 }
                 fingerprints.push(fp);
                 warning_files.push((String::new(), known));
+                findings.push(AuditFinding {
+                    code: String::new(),
+                    file: String::new(),
+                    line: None,
+                    col: None,
+                    message: cmsg.clone(),
+                    known,
+                    is_error: false,
+                });
                 if opts.github {
                     let severity = if effective_allow { "warning" } else { "error" };
                     annotations.push(github_annotation(severity, "", None, None, &cmsg));
@@ -1446,6 +1506,15 @@ pub(crate) fn run_audit(
                 }
                 fingerprints.push(fp);
                 warning_files.push((finding.file_rel.clone(), known));
+                findings.push(AuditFinding {
+                    code: finding.code.clone(),
+                    file: finding.file_rel.clone(),
+                    line: Some(finding.line_no),
+                    col: Some(finding.col),
+                    message: finding.message.clone(),
+                    known,
+                    is_error: false,
+                });
                 if !opts.quiet {
                     if opts.github {
                         let severity = if known || opts.allow_warnings {
@@ -1509,6 +1578,15 @@ pub(crate) fn run_audit(
                 }
                 fingerprints.push(fp);
                 warning_files.push((finding.file_rel.clone(), known));
+                findings.push(AuditFinding {
+                    code: finding.code.clone(),
+                    file: finding.file_rel.clone(),
+                    line: Some(finding.line_no),
+                    col: Some(finding.col),
+                    message: finding.message.clone(),
+                    known,
+                    is_error: false,
+                });
                 if !opts.quiet {
                     if opts.github {
                         let severity = if known || opts.allow_warnings {
@@ -1567,6 +1645,8 @@ pub(crate) fn run_audit(
         }
     }
 
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let slow = deadline_exceeded(elapsed_ms, opts.max_seconds);
     AuditResult {
         warnings,
         known_warnings,
@@ -1574,6 +1654,9 @@ pub(crate) fn run_audit(
         exit_code: status.code().unwrap_or(EXIT_FATAL),
         fingerprints,
         warning_files,
+        findings,
+        elapsed_ms,
+        slow,
     }
 }
 
