@@ -1,6 +1,6 @@
 //! The two `--help` texts (English / Russian) and `print_help`.
 
-use crate::lang::*;
+use crate::lang::pick;
 
 pub(crate) const HELP_EN: &str = r#"rust-inquisitor — an aggressive wrapper around cargo
 

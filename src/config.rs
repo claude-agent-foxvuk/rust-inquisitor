@@ -5,7 +5,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use crate::lang::*;
+use crate::lang::{env_flag, pick};
 
 #[derive(Default)]
 pub(crate) struct ProjectConfig {
@@ -114,7 +114,7 @@ pub(crate) fn load_project_config(start: &Path) -> (Option<PathBuf>, ProjectConf
 
 /// Strictness resolution: CLI flag > env var > project config > default.
 /// The default is maximal strictness — strict mode is ON unless something
-/// explicitly turns it off (`strict = false` or RUST_INQUISITOR_STRICT=0).
+/// explicitly turns it off (`strict = false` or `RUST_INQUISITOR_STRICT=0`).
 pub(crate) fn strict_from(cli_override: bool, env: Option<bool>, cfg: &ProjectConfig) -> bool {
     if cli_override {
         return true;
@@ -154,7 +154,7 @@ pub(crate) fn load_baseline(path: &Path) -> Option<std::collections::HashSet<Str
     let text = std::fs::read_to_string(path).ok()?;
     Some(
         text.lines()
-            .map(|l| l.trim())
+            .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(str::to_string)
             .collect(),
@@ -290,22 +290,23 @@ pub(crate) fn ymd_expired(expires: (i32, u32, u32), today: (i32, u32, u32)) -> b
 pub(crate) fn civil_from_days(z_in: i64) -> (i32, u32, u32) {
     let z = z_in + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
+    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(0);
+    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(0);
     let year = if m <= 2 { y + 1 } else { y };
-    (year as i32, m, d)
+    (i32::try_from(year).unwrap_or(0), m, d)
 }
 
 pub(crate) fn today_ymd() -> (i32, u32, u32) {
     let days = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| {
+            i64::try_from(d.as_secs() / 86_400).unwrap_or(i64::MAX)
+        });
     civil_from_days(days)
 }
 

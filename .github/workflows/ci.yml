@@ -27,6 +27,8 @@ jobs:
         run: cargo fmt --check
       - name: Clippy (warnings are errors here too)
         run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy pedantic (the inquisitor judges itself)
+        run: cargo clippy --all-targets -- -D warnings -D clippy::pedantic
       - name: Unit tests
         run: cargo test
       - name: Build release binary

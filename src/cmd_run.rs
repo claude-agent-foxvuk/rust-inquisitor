@@ -7,8 +7,12 @@ use std::path::{Path, PathBuf};
 #[allow(unused_imports)]
 use std::process::Command;
 
-use crate::destroyer::*;
-use crate::helper::*;
+use crate::destroyer::{AuditOptions, escalate_line, run_audit};
+use crate::helper::{
+    baseline_path_for, env_flag, find_manifest_dir, find_workspace_root, is_russian, load_baseline,
+    load_project_config, load_ratchet, pick, ratchet_path_for, resolve_allow_warnings,
+    resolve_github, resolve_strict,
+};
 use crate::{EXIT_BLOCKED_WARNINGS, EXIT_FATAL};
 
 /// Original path a crab backup belongs to: strip the backup suffix.
@@ -40,8 +44,7 @@ pub(crate) fn collect_crab_backups(dir: &Path, out: &mut Vec<PathBuf>) {
             }
         } else if path
             .file_name()
-            .map(|n| n.to_string_lossy().ends_with(".rust-inquisitor-crab.bak"))
-            .unwrap_or(false)
+            .is_some_and(|n| n.to_string_lossy().ends_with(".rust-inquisitor-crab.bak"))
         {
             out.push(path);
         }
@@ -152,12 +155,14 @@ pub(crate) fn crab_command(args: &[String]) -> i32 {
 /// Kraken only inspects: it never runs the user's command, never bites
 /// (no crab) and writes no baseline. Findings from every phase are
 /// deduplicated by fingerprint before counting.
+// One cohesive command handler: parse args, do the action, print the verdict.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn kraken_command(
     rest: &[String],
     cargo_cmd: &Path,
     allow_cli: bool,
     github_cli: bool,
-    sarif: Option<PathBuf>,
+    sarif: Option<&PathBuf>,
 ) -> i32 {
     let manifest_dir = find_manifest_dir(rest);
     let (_, pcfg) = load_project_config(&manifest_dir);
@@ -200,7 +205,7 @@ pub(crate) fn kraken_command(
             quiet: false,
             strict: true,
             github,
-            sarif: if idx == 0 { sarif.clone() } else { None },
+            sarif: if idx == 0 { sarif.cloned() } else { None },
             no_unsafe: true,
             panic_override: None,
             max_seconds: None,
@@ -292,6 +297,8 @@ pub(crate) fn kraken_command(
 /// tightens. `--set` records the current count (refusing to raise it without
 /// `--force`); normal audits then pass at/under the ceiling and block above
 /// it. Bare `ratchet` shows ceiling vs current; `--clear` removes the file.
+// One cohesive command handler: parse args, do the action, print the verdict.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn ratchet_command(rest: &[String], cargo_cmd: &Path) -> i32 {
     let set = rest.iter().any(|a| a == "--set");
     let force = rest.iter().any(|a| a == "--force");
@@ -472,10 +479,8 @@ pub(crate) fn sniff_class(line: &str) -> u8 {
     let t = line.trim_start();
     if t.starts_with("error") {
         2
-    } else if t.starts_with("warning") {
-        1
     } else {
-        0
+        u8::from(t.starts_with("warning"))
     }
 }
 
@@ -589,6 +594,8 @@ pub(crate) fn fire_on_fail_hook() {
     }
 }
 
+// One cohesive command handler: parse args, do the action, print the verdict.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
     let strict_token = args.iter().any(|a| a == "--strict");
     let prune = args.iter().any(|a| a == "--prune");
@@ -667,26 +674,23 @@ pub(crate) fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
     let path = baseline_path_for(&dir);
     let mut pruned_count = 0usize;
     if prune {
-        match load_baseline(&path) {
-            Some(existing) => {
-                let before = existing.len();
-                fps.retain(|fp| existing.contains(fp));
-                pruned_count = before.saturating_sub(fps.len());
+        if let Some(existing) = load_baseline(&path) {
+            let before = existing.len();
+            fps.retain(|fp| existing.contains(fp));
+            pruned_count = before.saturating_sub(fps.len());
+        } else {
+            if is_russian() {
+                eprintln!(
+                    "[rust-inquisitor] 💀 FATAL: baseline не найден ({}) — prune нечего.",
+                    path.display()
+                );
+            } else {
+                eprintln!(
+                    "[rust-inquisitor] 💀 FATAL: no baseline found ({}) — nothing to prune.",
+                    path.display()
+                );
             }
-            None => {
-                if is_russian() {
-                    eprintln!(
-                        "[rust-inquisitor] 💀 FATAL: baseline не найден ({}) — prune нечего.",
-                        path.display()
-                    );
-                } else {
-                    eprintln!(
-                        "[rust-inquisitor] 💀 FATAL: no baseline found ({}) — nothing to prune.",
-                        path.display()
-                    );
-                }
-                return EXIT_BLOCKED_WARNINGS;
-            }
+            return EXIT_BLOCKED_WARNINGS;
         }
     }
     let mut text = String::from(

@@ -2,13 +2,17 @@
 //! and removal, `doctor` (text + JSON), and shell completions.
 
 use std::env;
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 #[allow(unused_imports)]
 use std::process::Command;
 
-use crate::destroyer::*;
-use crate::helper::*;
+use crate::destroyer::{CrabMode, crab_mode};
+use crate::helper::{
+    assignment_value, baseline_path_for, env_flag, find_manifest_dir, is_russian, json_escape,
+    load_baseline, load_project_config, pick, resolve_github, resolve_strict,
+};
 
 pub(crate) fn base_name(raw: &str) -> Option<String> {
     let name = Path::new(raw)
@@ -112,12 +116,11 @@ pub(crate) fn next_value(
     i: &mut usize,
     flag: &str,
 ) -> Result<String, String> {
-    match inline {
-        Some(v) => Ok(v),
-        None => {
-            *i += 1;
-            args.get(*i).cloned().ok_or_else(|| flag.to_string())
-        }
+    if let Some(v) = inline {
+        Ok(v)
+    } else {
+        *i += 1;
+        args.get(*i).cloned().ok_or_else(|| flag.to_string())
     }
 }
 
@@ -222,16 +225,13 @@ pub(crate) fn plan_wrapper_install(config: &str, exe: &str) -> WrapperInstallPla
         block.push(format!("{key} = {}", toml_basic_string(exe)));
     }
     let mut lines: Vec<String> = config.lines().map(str::to_string).collect();
-    match lines.iter().position(|l| l.trim() == "[build]") {
-        Some(idx) => {
-            for (off, bline) in block.iter().enumerate() {
-                lines.insert(idx + 1 + off, bline.clone());
-            }
+    if let Some(idx) = lines.iter().position(|l| l.trim() == "[build]") {
+        for (off, bline) in block.iter().enumerate() {
+            lines.insert(idx + 1 + off, bline.clone());
         }
-        None => {
-            lines.push("[build]".to_string());
-            lines.extend(block);
-        }
+    } else {
+        lines.push("[build]".to_string());
+        lines.extend(block);
     }
     let mut text = lines.join("\n");
     text.push('\n');
@@ -289,7 +289,7 @@ pub(crate) fn append_shim_block(rc: &str, shim_dir: &str) -> String {
     out.push('\n');
     out.push_str(SHIM_MARKER);
     out.push('\n');
-    out.push_str(&format!("export PATH=\"{shim_dir}:$PATH\""));
+    let _ = write!(out, "export PATH=\"{shim_dir}:$PATH\"");
     out.push('\n');
     out.push_str(SHIM_END);
     out.push('\n');
@@ -342,9 +342,10 @@ pub(crate) fn cargo_home_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn exe_path_string() -> String {
-    env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "rust-inquisitor".to_string())
+    env::current_exe().map_or_else(
+        |_| "rust-inquisitor".to_string(),
+        |p| p.to_string_lossy().into_owned(),
+    )
 }
 
 /// Copy `path` to `<name>.rust-inquisitor.bak.<unix-seconds>.<pid>` next to it.
@@ -354,8 +355,7 @@ pub(crate) fn backup_file(path: &Path) -> Option<PathBuf> {
     }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let name = format!(
         "{}.rust-inquisitor.bak.{secs}.{}",
         path.file_name()?.to_string_lossy(),
@@ -366,6 +366,8 @@ pub(crate) fn backup_file(path: &Path) -> Option<PathBuf> {
     Some(backup)
 }
 
+// One cohesive command handler: parse args, do the action, print the verdict.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn do_install_wrapper(exe: &str) -> bool {
     let Some(cargo_home) = cargo_home_dir() else {
         eprintln!(
@@ -531,6 +533,8 @@ pub(crate) fn shim_dir() -> Option<PathBuf> {
     }
 }
 
+// One cohesive command handler: parse args, do the action, print the verdict.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn do_install_shim(exe: &str) -> bool {
     let Some(dir) = shim_dir() else {
         eprintln!(
@@ -709,7 +713,7 @@ pub(crate) fn do_install_shim(exe: &str) -> bool {
     }
 }
 
-pub(crate) fn do_uninstall_wrapper(binary: &Option<String>) -> bool {
+pub(crate) fn do_uninstall_wrapper(binary: Option<&String>) -> bool {
     let Some(cargo_home) = cargo_home_dir() else {
         eprintln!(
             "{}",
@@ -733,7 +737,7 @@ pub(crate) fn do_uninstall_wrapper(binary: &Option<String>) -> bool {
         return true;
     }
     let config = std::fs::read_to_string(&cfg).unwrap_or_default();
-    let needle = binary.as_deref().unwrap_or("rust-inquisitor");
+    let needle = binary.map_or("rust-inquisitor", |b| b.as_str());
     let new_text = remove_wrapper_lines(&config, needle);
     if new_text == config {
         if is_russian() {
@@ -900,7 +904,7 @@ pub(crate) fn uninstall_passive(args: &[String]) -> i32 {
     };
     let mut ok = true;
     if matches!(mode, PassiveMode::Wrapper | PassiveMode::Both) {
-        ok = do_uninstall_wrapper(&binary) && ok;
+        ok = do_uninstall_wrapper(binary.as_ref()) && ok;
     }
     if matches!(mode, PassiveMode::Shim | PassiveMode::Both) {
         ok = do_uninstall_shim() && ok;
@@ -927,6 +931,8 @@ pub(crate) fn find_on_path(exe: &str) -> Option<PathBuf> {
         .find(|c| c.is_file())
 }
 
+// Text-mode doctor: every diagnostic section in one report.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn doctor(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--json") {
         return doctor_json();
@@ -1245,8 +1251,43 @@ pub(crate) fn capture_first_line(prog: &Path, args: &[&str]) -> Option<String> {
 
 /// Machine-readable `doctor --json` snapshot: version, binary, cargo/rustc
 /// paths and versions, wrapper + rustdoc + shim state, effective env.
+fn doctor_wrapper_keys_json(config_text: &str, exe: &str) -> (usize, usize, usize, String) {
+    let mut ours = 0usize;
+    let mut foreign = 0usize;
+    let mut free = 0usize;
+    let mut keys_json = String::new();
+    for key in WRAPPER_KEYS
+        .iter()
+        .copied()
+        .chain(std::iter::once(RUSTDOC_KEY))
+    {
+        let (state, value_json) = match key_state(config_text, key, exe) {
+            KeyState::Ours => {
+                ours += 1;
+                ("ours", "null".to_string())
+            }
+            KeyState::Free => {
+                free += 1;
+                ("free", "null".to_string())
+            }
+            KeyState::Other(v) => {
+                foreign += 1;
+                ("foreign", format!("\"{}\"", json_escape(&v)))
+            }
+        };
+        if !keys_json.is_empty() {
+            keys_json.push(',');
+        }
+        let _ = write!(
+            keys_json,
+            "{{\"key\":\"{key}\",\"state\":\"{state}\",\"value\":{value_json}}}"
+        );
+    }
+    (ours, foreign, free, keys_json)
+}
+
 pub(crate) fn doctor_json() -> i32 {
-    fn opt_str(v: &Option<String>) -> String {
+    fn opt_str(v: Option<&String>) -> String {
         match v {
             Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
@@ -1269,36 +1310,7 @@ pub(crate) fn doctor_json() -> i32 {
         }
         None => (None, String::new()),
     };
-    let mut ours = 0usize;
-    let mut foreign = 0usize;
-    let mut free = 0usize;
-    let mut keys_json = String::new();
-    for key in WRAPPER_KEYS
-        .iter()
-        .copied()
-        .chain(std::iter::once(RUSTDOC_KEY))
-    {
-        let (state, value_json) = match key_state(&config_text, key, &exe) {
-            KeyState::Ours => {
-                ours += 1;
-                ("ours", "null".to_string())
-            }
-            KeyState::Free => {
-                free += 1;
-                ("free", "null".to_string())
-            }
-            KeyState::Other(v) => {
-                foreign += 1;
-                ("foreign", format!("\"{}\"", json_escape(&v)))
-            }
-        };
-        if !keys_json.is_empty() {
-            keys_json.push(',');
-        }
-        keys_json.push_str(&format!(
-            "{{\"key\":\"{key}\",\"state\":\"{state}\",\"value\":{value_json}}}"
-        ));
-    }
+    let (ours, foreign, free, keys_json) = doctor_wrapper_keys_json(&config_text, &exe);
     let (shim_present, shim_dir_json) = match shim_dir() {
         Some(d) => (
             d.join("cargo").exists() || d.join("cargo.exe").exists(),
@@ -1314,38 +1326,43 @@ pub(crate) fn doctor_json() -> i32 {
         "explicit"
     };
     let mut out = String::new();
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "{{\"version\":\"{}\",\"binary\":\"{}\",\"language\":\"{}\"",
         env!("CARGO_PKG_VERSION"),
         json_escape(&exe),
         if is_russian() { "ru" } else { "en" }
-    ));
-    out.push_str(&format!(
+    );
+    let _ = write!(
+        out,
         ",\"cargo\":{},\"rustc\":{},\"rustc_version\":{}",
-        opt_str(&cargo_path),
-        opt_str(&rustc_path),
-        opt_str(&rustc_version)
-    ));
-    out.push_str(&format!(
+        opt_str(cargo_path.as_ref()),
+        opt_str(rustc_path.as_ref()),
+        opt_str(rustc_version.as_ref())
+    );
+    let _ = write!(
+        out,
         ",\"wrapper\":{{\"ours\":{ours},\"foreign\":{foreign},\"free\":{free},\"config_dir\":{},\"keys\":[{keys_json}]}}",
-        opt_str(&config_dir)
-    ));
-    out.push_str(&format!(
+        opt_str(config_dir.as_ref())
+    );
+    let _ = write!(
+        out,
         ",\"shim\":{{\"present\":{shim_present},\"dir\":{shim_dir_json}}}"
-    ));
+    );
     let panic_police_on =
         !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE") && project_cfg.panic_police.unwrap_or(true);
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         ",\"strict\":{},\"panic_police\":{},\"github\":{},\"status\":\"{status}\"}}",
         resolve_strict(false, &project_cfg),
         panic_police_on,
         resolve_github(false, &project_cfg)
-    ));
+    );
     println!("{out}");
     0
 }
 
-pub(crate) const COMP_BASH: &str = r##"_rust_inquisitor() {
+pub(crate) const COMP_BASH: &str = r#"_rust_inquisitor() {
     local cur prev
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
@@ -1362,9 +1379,9 @@ pub(crate) const COMP_BASH: &str = r##"_rust_inquisitor() {
     COMPREPLY=( $(compgen -f -- "$cur") )
 }
 complete -F _rust_inquisitor rust-inquisitor
-"##;
+"#;
 
-pub(crate) const COMP_ZSH: &str = r##"#compdef rust-inquisitor
+pub(crate) const COMP_ZSH: &str = r#"#compdef rust-inquisitor
 _rust_inquisitor() {
   local -a subs
   subs=(
@@ -1404,9 +1421,9 @@ _rust_inquisitor() {
   _arguments -C '1:subcommand:_values "subcommand" $subs' '*::arg:_files'
 }
 _rust_inquisitor "$@"
-"##;
+"#;
 
-pub(crate) const COMP_FISH: &str = r##"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map carpet file sniff grep customs autopsy interrogate"
+pub(crate) const COMP_FISH: &str = r#"complete -c rust-inquisitor -n "__fish_use_subcommand" -f -a "build check clippy test run bench nextest doc install-passive uninstall-passive doctor completions baseline crab kraken fix ratchet map carpet file sniff grep customs autopsy interrogate"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from install-passive uninstall-passive" -l mode -r -f -a "wrapper shim both"
 complete -c rust-inquisitor -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
 complete -c rust-inquisitor -l allow-warnings -f -d "Do not block on warnings"
@@ -1416,16 +1433,16 @@ complete -c rust-inquisitor -l sarif -f -d "Write SARIF report"
 complete -c rust-inquisitor -l max-seconds -r -d "Audit stopwatch limit (seconds)"
 complete -c rust-inquisitor -l manifest-path -rF -d "Path to Cargo.toml"
 complete -c rust-inquisitor -l binary -rF -d "Path to the rust-inquisitor binary"
-"##;
+"#;
 
-pub(crate) const COMP_POWERSHELL: &str = r##"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
+pub(crate) const COMP_POWERSHELL: &str = r#"Register-ArgumentCompleter -CommandName rust-inquisitor -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $subs = @('build','check','clippy','test','run','bench','nextest','doc','install-passive','uninstall-passive','doctor','completions','baseline','crab','kraken','fix','ratchet','map','carpet','file','sniff','grep','customs','autopsy','interrogate','--allow-warnings','--strict','--github','--sarif','--max-seconds','--help','--version')
     $subs -like "$wordToComplete*" | ForEach-Object {
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
 }
-"##;
+"#;
 
 pub(crate) fn completion_script(shell: &str) -> Option<&'static str> {
     match shell {
@@ -1438,21 +1455,18 @@ pub(crate) fn completion_script(shell: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn completions(args: &[String]) -> i32 {
-    let shell = args.first().map(String::as_str).unwrap_or("");
-    match completion_script(shell) {
-        Some(script) => {
-            print!("{script}");
-            0
+    let shell = args.first().map_or("", String::as_str);
+    if let Some(script) = completion_script(shell) {
+        print!("{script}");
+        0
+    } else {
+        if is_russian() {
+            eprintln!("error: неизвестная оболочка: {shell}");
+            eprintln!("Использование: rust-inquisitor completions bash|zsh|fish|powershell");
+        } else {
+            eprintln!("error: unknown shell: {shell}");
+            eprintln!("Usage: rust-inquisitor completions bash|zsh|fish|powershell");
         }
-        None => {
-            if is_russian() {
-                eprintln!("error: неизвестная оболочка: {shell}");
-                eprintln!("Использование: rust-inquisitor completions bash|zsh|fish|powershell");
-            } else {
-                eprintln!("error: unknown shell: {shell}");
-                eprintln!("Usage: rust-inquisitor completions bash|zsh|fish|powershell");
-            }
-            2
-        }
+        2
     }
 }

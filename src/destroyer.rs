@@ -12,7 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use crate::helper::*;
+use crate::helper::{
+    ProjectConfig, base_name, baseline_path_for, diagnostic_code, diagnostic_fingerprint, env_flag,
+    find_manifest_dir, is_russian, is_rustc_summary_diagnostic, json_escape, json_string_field,
+    json_string_field_last, json_u32_field, load_baseline, load_project_config,
+    parse_json_string_at, pick, resolve_strict,
+};
 use crate::{EXIT_COMPILER_FAILURE, EXIT_FATAL};
 
 /// Escalate the first-line prefix: `warning:` -> `error:`, `error:`/`error[` -> `fatal error...`
@@ -92,7 +97,11 @@ pub(crate) fn is_self_nesting(argv0_name: &str, compiler: &str) -> bool {
 pub(crate) fn is_rustdoc_wrapper_invocation(args: &[String]) -> bool {
     args.first().is_some_and(|a| a.starts_with('-'))
         && args.iter().any(|a| a == "--crate-name")
-        && args.iter().any(|a| a.ends_with(".rs"))
+        && args.iter().any(|a| {
+            Path::new(a)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+        })
 }
 pub(crate) fn run_rustdoc_wrapper(args: &[String]) -> i32 {
     run_compiler_with("rustdoc", args, "")
@@ -110,65 +119,34 @@ pub(crate) fn run_compiler_wrapper(args: &[String], argv0_name: &str) -> i32 {
     };
     run_compiler_with(compiler, compiler_args, argv0_name)
 }
-pub(crate) fn run_compiler_with(compiler: &str, compiler_args: &[String], argv0_name: &str) -> i32 {
-    if is_self_nesting(argv0_name, compiler) {
-        return match Command::new(compiler).args(compiler_args).status() {
-            Ok(status) => status.code().unwrap_or(EXIT_COMPILER_FAILURE),
-            Err(e) => {
-                if is_russian() {
-                    eprintln!("error: rust-inquisitor: не смог запустить {compiler}: {e}");
-                } else {
-                    eprintln!("error: rust-inquisitor: failed to launch {compiler}: {e}");
-                }
-                EXIT_COMPILER_FAILURE
-            }
-        };
-    }
-    let allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
-    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
-        None
+fn report_launch_failure(compiler: &str, e: &std::io::Error) {
+    if is_russian() {
+        eprintln!("error: rust-inquisitor: не смог запустить {compiler}: {e}");
     } else {
-        load_baseline(&baseline_path_for(&find_manifest_dir(&[])))
-    };
-
-    // Strict mode (env only here): inject the same --force-warn flags into
-    // real compilations. Probes (-vV/--print) have no --crate-name and are
-    // left alone; under clippy-driver the flags go after the rustc token.
+        eprintln!("error: rust-inquisitor: failed to launch {compiler}: {e}");
+    }
+}
+fn strict_augmented_args(compiler: &str, compiler_args: &[String]) -> Vec<String> {
     let (_, project_cfg) = load_project_config(&find_manifest_dir(&[]));
-    let augmented_args: Vec<String> = if resolve_strict(false, &project_cfg)
+    if resolve_strict(false, &project_cfg)
         && compiler != "rustdoc"
         && compiler_args.iter().any(|a| a == "--crate-name")
     {
         let clippy = base_name(compiler).is_some_and(|b| b.contains("clippy"));
-        let position = if clippy { 1 } else { 0 }.min(compiler_args.len());
+        let position = usize::from(clippy).min(compiler_args.len());
         let mut v: Vec<String> = compiler_args[..position].to_vec();
         v.extend(strict_force_warn_flags(clippy));
         v.extend(compiler_args[position..].iter().cloned());
         v
     } else {
         Vec::new()
-    };
-    let effective_args: &[String] = if augmented_args.is_empty() {
-        compiler_args
-    } else {
-        &augmented_args
-    };
-
-    let output = match Command::new(compiler).args(effective_args).output() {
-        Ok(o) => o,
-        Err(e) => {
-            if is_russian() {
-                eprintln!("error: rust-inquisitor: не смог запустить {compiler}: {e}");
-            } else {
-                eprintln!("error: rust-inquisitor: failed to launch {compiler}: {e}");
-            }
-            return EXIT_COMPILER_FAILURE;
-        }
-    };
-
-    let _ = io::stdout().lock().write_all(&output.stdout);
-
-    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    }
+}
+fn process_wrapper_stderr(
+    stderr_text: &str,
+    allow_warnings: bool,
+    baseline: Option<&std::collections::HashSet<String>>,
+) -> (usize, usize) {
     let mut warnings = 0usize;
     let mut errors = 0usize;
     for line in stderr_text.lines() {
@@ -186,7 +164,7 @@ pub(crate) fn run_compiler_with(compiler: &str, compiler_args: &[String], argv0_
                     &json_string_field(line, "file_name").unwrap_or_default(),
                     &json_string_field(line, "message").unwrap_or_default(),
                 );
-                let known = baseline.as_ref().is_some_and(|set| set.contains(&fp));
+                let known = baseline.is_some_and(|set| set.contains(&fp));
                 if !known {
                     warnings += 1;
                 }
@@ -211,6 +189,48 @@ pub(crate) fn run_compiler_with(compiler: &str, compiler_args: &[String], argv0_
             eprintln!("{}", escalate_line(line, allow_warnings));
         }
     }
+    (warnings, errors)
+}
+pub(crate) fn run_compiler_with(compiler: &str, compiler_args: &[String], argv0_name: &str) -> i32 {
+    if is_self_nesting(argv0_name, compiler) {
+        return match Command::new(compiler).args(compiler_args).status() {
+            Ok(status) => status.code().unwrap_or(EXIT_COMPILER_FAILURE),
+            Err(e) => {
+                report_launch_failure(compiler, &e);
+                EXIT_COMPILER_FAILURE
+            }
+        };
+    }
+    let allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&find_manifest_dir(&[])))
+    };
+
+    // Strict mode (env only here): inject the same --force-warn flags into
+    // real compilations. Probes (-vV/--print) have no --crate-name and are
+    // left alone; under clippy-driver the flags go after the rustc token.
+    let augmented_args = strict_augmented_args(compiler, compiler_args);
+    let effective_args: &[String] = if augmented_args.is_empty() {
+        compiler_args
+    } else {
+        &augmented_args
+    };
+
+    let output = match Command::new(compiler).args(effective_args).output() {
+        Ok(o) => o,
+        Err(e) => {
+            report_launch_failure(compiler, &e);
+            return EXIT_COMPILER_FAILURE;
+        }
+    };
+
+    let _ = io::stdout().lock().write_all(&output.stdout);
+
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    let (warnings, errors) =
+        process_wrapper_stderr(&stderr_text, allow_warnings, baseline.as_ref());
 
     let code = output.status.code().unwrap_or(EXIT_COMPILER_FAILURE);
     if code != 0 || errors > 0 {
@@ -240,11 +260,7 @@ pub(crate) const AUDIT_DROP_EXACT: &[&str] = &[
 pub(crate) fn build_audit_args(sub: &str, rest: &[String], strict: bool) -> (String, Vec<String>) {
     let mut out: Vec<String> = Vec::new();
     // `cargo nextest run …` audits as a plain `check`; skip its "run" token.
-    let mut i = if sub == "nextest" && rest.first().map(String::as_str) == Some("run") {
-        1
-    } else {
-        0
-    };
+    let mut i = usize::from(sub == "nextest" && rest.first().map(String::as_str) == Some("run"));
     while i < rest.len() {
         let a = &rest[i];
         if a == "--" {
@@ -425,7 +441,7 @@ pub(crate) fn sanitize_rustflags_value(value: &str) -> (String, bool) {
     }
     (kept.join(" "), changed)
 }
-/// Sanitize inherited RUSTFLAGS / CARGO_ENCODED_RUSTFLAGS for an audit child.
+/// Sanitize inherited RUSTFLAGS / `CARGO_ENCODED_RUSTFLAGS` for an audit child.
 /// Returns the variable to set and its cleaned value (possibly empty, which
 /// clears it); `None` when neither variable is present.
 pub(crate) fn sanitized_rustflags_env() -> Option<(String, String)> {
@@ -497,27 +513,29 @@ pub(crate) fn github_annotation(
 ) -> String {
     let mut props = String::new();
     if !file.is_empty() {
-        props.push_str(&format!(" file={}", annotation_escape_prop(file)));
+        let _ = std::fmt::Write::write_fmt(
+            &mut props,
+            format_args!(" file={}", annotation_escape_prop(file)),
+        );
         if let Some(line) = line {
-            props.push_str(&format!(",line={line}"));
+            let _ = std::fmt::Write::write_fmt(&mut props, format_args!(",line={line}"));
         }
         if let Some(col) = col {
-            props.push_str(&format!(",col={col}"));
+            let _ = std::fmt::Write::write_fmt(&mut props, format_args!(",col={col}"));
         }
     }
     format!("::{severity}{props}::{}\n", annotation_escape_data(message))
 }
 /// 1% easter egg: a crab "eats" the (already clean) build. Purely cosmetic —
-/// the crab never touches files. Disable: RUST_INQUISITOR_NO_CRAB=1,
-/// summon on demand: RUST_INQUISITOR_CRAB=1.
+/// the crab never touches files. Disable: `RUST_INQUISITOR_NO_CRAB=1`,
+/// summon on demand: `RUST_INQUISITOR_CRAB=1`.
 pub(crate) fn crab_roll(seed: u64) -> bool {
     seed.is_multiple_of(100)
 }
 pub(crate) fn crab_seed() -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
     now ^ (u64::from(std::process::id()) << 32) ^ (now >> 17)
 }
 /// (first eaten code-line index, how many code lines) for a file.
@@ -543,8 +561,9 @@ pub(crate) fn is_december_month(days: i64) -> bool {
 pub(crate) fn crab_is_december() -> bool {
     let days = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0);
+        .map_or(0, |d| {
+            i64::try_from(d.as_secs() / 86_400).unwrap_or(i64::MAX)
+        });
     is_december_month(days)
 }
 pub(crate) fn crab_art_lines() -> &'static [&'static str] {
@@ -622,8 +641,8 @@ pub(crate) fn crab_mode(cfg: &ProjectConfig) -> CrabMode {
 /// Easter egg, ~1% on a passing audit: the crab REALLY eats 1–3 lines of a
 /// random local .rs file — but only after saving a byte-exact backup next
 /// to it and printing the restore command. Files that already have a crab
-/// backup are skipped. Disable: RUST_INQUISITOR_NO_CRAB=1 or
-/// `crab = false` in .rust-inquisitor.toml. Summon: RUST_INQUISITOR_CRAB=1.
+/// backup are skipped. Disable: `RUST_INQUISITOR_NO_CRAB=1` or
+/// `crab = false` in .rust-inquisitor.toml. Summon: `RUST_INQUISITOR_CRAB=1`.
 pub(crate) fn maybe_crab(manifest_dir: &Path) {
     let (_, cfg) = load_project_config(manifest_dir);
     let mode = crab_mode(&cfg);
@@ -638,7 +657,7 @@ pub(crate) fn maybe_crab(manifest_dir: &Path) {
     collect_rs_files(&manifest_dir.join("src"), &mut files);
     files.sort();
     if !files.is_empty() {
-        let start_idx = (seed as usize) % files.len();
+        let start_idx = usize::try_from(seed).unwrap_or(usize::MAX) % files.len();
         for k in 0..files.len() {
             let path = &files[(start_idx + k) % files.len()];
             let bak = crab_backup_path(path);
@@ -663,9 +682,16 @@ pub(crate) fn maybe_crab(manifest_dir: &Path) {
             };
             let first = code_idx[rel_start];
             let last = code_idx[rel_start + count - 1];
-            let mut new_lines: Vec<String> = lines[..first].iter().map(|s| s.to_string()).collect();
+            let mut new_lines: Vec<String> = lines[..first]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect();
             new_lines.extend(crab_replacement_lines(count, &bak, path));
-            new_lines.extend(lines[last + 1..].iter().map(|s| s.to_string()));
+            new_lines.extend(
+                lines[last + 1..]
+                    .iter()
+                    .map(std::string::ToString::to_string),
+            );
             let mut new_text = new_lines.join("\n");
             if text.ends_with('\n') {
                 new_text.push('\n');
@@ -712,6 +738,8 @@ pub(crate) fn maybe_crab(manifest_dir: &Path) {
 // ---------- project config (.rust-inquisitor.toml) ----------
 
 // ---------- audit ----------
+// Options bag mirroring the CLI/env/config flags one-to-one.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct AuditOptions {
     pub(crate) allow_warnings: bool,
     pub(crate) quiet: bool,
@@ -805,7 +833,9 @@ pub(crate) fn panic_findings_in_line(
             continue;
         }
         if let Some(idx) = line.find(needle.as_str()) {
-            let col = line[..idx].chars().count() as u32 + 1;
+            let col = u32::try_from(line[..idx].chars().count())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
             out.push((needle.clone(), code.clone(), col));
         }
     }
@@ -860,8 +890,10 @@ pub(crate) fn scan_unsafe_blocks(manifest_dir: &Path) -> Vec<PanicFinding> {
             findings.push(PanicFinding {
                 code: "unsafe_block".to_string(),
                 file_rel: rel.clone(),
-                line_no: i as u32 + 1,
-                col: line[..pos].chars().count() as u32 + 1,
+                line_no: u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1),
+                col: u32::try_from(line[..pos].chars().count())
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(1),
                 message: pick(
                     "unsafe block — the compiler's checks are switched off here",
                     "unsafe-блок — проверки компилятора здесь отключены",
@@ -908,7 +940,8 @@ pub(crate) fn scan_panic_patterns(
         for (i, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if in_test_region {
-                test_depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                test_depth += i32::try_from(line.matches('{').count()).unwrap_or(i32::MAX)
+                    - i32::try_from(line.matches('}').count()).unwrap_or(i32::MAX);
                 if test_depth <= 0 {
                     in_test_region = false;
                 }
@@ -917,8 +950,8 @@ pub(crate) fn scan_panic_patterns(
             if pending_cfg_test {
                 if trimmed.contains('{') {
                     in_test_region = true;
-                    test_depth =
-                        line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                    test_depth = i32::try_from(line.matches('{').count()).unwrap_or(i32::MAX)
+                        - i32::try_from(line.matches('}').count()).unwrap_or(i32::MAX);
                     pending_cfg_test = false;
                     if test_depth <= 0 {
                         in_test_region = false;
@@ -939,7 +972,7 @@ pub(crate) fn scan_panic_patterns(
                 findings.push(PanicFinding {
                     code,
                     file_rel: rel.clone(),
-                    line_no: i as u32 + 1,
+                    line_no: u32::try_from(i).unwrap_or(u32::MAX).saturating_add(1),
                     col,
                     message: pick(
                         &format!(
@@ -963,9 +996,8 @@ pub(crate) fn scan_panic_patterns(
 /// outside the root package's src/ must be touched too.
 pub(crate) fn touch_local_sources(manifest_dir: &Path) {
     fn walk(dir: &Path) {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -984,7 +1016,7 @@ pub(crate) fn touch_local_sources(manifest_dir: &Path) {
     }
     walk(manifest_dir);
 }
-/// Set the file's mtime to now without touching its content (File::set_times, std).
+/// Set the file's mtime to now without touching its content (<File::set_times>, std).
 pub(crate) fn filetime_touch(path: &Path) -> io::Result<()> {
     let f = std::fs::OpenOptions::new().write(true).open(path)?;
     let now = std::time::SystemTime::now();
@@ -1011,36 +1043,47 @@ pub(crate) fn build_sarif(entries: &[SarifEntry]) -> String {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            "{{\"id\":\"{}\",\"shortDescription\":{{\"text\":\"{}\"}}}}",
-            json_escape(rule),
-            json_escape(rule)
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{{\"id\":\"{}\",\"shortDescription\":{{\"text\":\"{}\"}}}}",
+                json_escape(rule),
+                json_escape(rule)
+            ),
+        );
     }
     out.push_str("]}},\"results\":[");
     for (i, e) in entries.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            "{{\"ruleId\":\"{}\",\"level\":\"{}\",\"message\":{{\"text\":\"{}\"}}",
-            json_escape(&e.rule),
-            e.level,
-            json_escape(e.message.lines().next().unwrap_or(""))
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{{\"ruleId\":\"{}\",\"level\":\"{}\",\"message\":{{\"text\":\"{}\"}}",
+                json_escape(&e.rule),
+                e.level,
+                json_escape(e.message.lines().next().unwrap_or(""))
+            ),
+        );
         if !e.file.is_empty() {
-            out.push_str(&format!(
-                ",\"locations\":[{{\"physicalLocation\":{{\"artifactLocation\":{{\"uri\":\"{}\"}},\"region\":{{\"startLine\":{},\"startColumn\":{}}}}}}}]",
-                json_escape(&e.file),
-                e.line.unwrap_or(1).max(1),
-                e.col.unwrap_or(1).max(1)
-            ));
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    ",\"locations\":[{{\"physicalLocation\":{{\"artifactLocation\":{{\"uri\":\"{}\"}},\"region\":{{\"startLine\":{},\"startColumn\":{}}}}}}}]",
+                    json_escape(&e.file),
+                    e.line.unwrap_or(1).max(1),
+                    e.col.unwrap_or(1).max(1)
+                ),
+            );
         }
         out.push('}');
     }
     out.push_str("]}]}\n");
     out
 }
+// The audit pipeline itself: spawn, stream, parse, count, report.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn run_audit(
     sub: &str,
     rest: &[String],
@@ -1105,21 +1148,18 @@ pub(crate) fn run_audit(
         }
     };
 
-    let mut stderr = match child.stderr.take() {
-        Some(s) => s,
-        None => {
-            return AuditResult {
-                warnings: 0,
-                known_warnings: 0,
-                errors: 0,
-                exit_code: EXIT_FATAL,
-                fingerprints: Vec::new(),
-                warning_files: Vec::new(),
-                findings: Vec::new(),
-                elapsed_ms: 0,
-                slow: false,
-            };
-        }
+    let Some(mut stderr) = child.stderr.take() else {
+        return AuditResult {
+            warnings: 0,
+            known_warnings: 0,
+            errors: 0,
+            exit_code: EXIT_FATAL,
+            fingerprints: Vec::new(),
+            warning_files: Vec::new(),
+            findings: Vec::new(),
+            elapsed_ms: 0,
+            slow: false,
+        };
     };
     let stderr_handle = {
         thread::spawn(move || {
@@ -1145,16 +1185,14 @@ pub(crate) fn run_audit(
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(_) => break,
+            let Ok(line) = line else {
+                break;
             };
             if !line.contains("compiler-message") {
                 continue; // compiler-artifact / build-script-executed etc. — silently skipped
             }
-            let level = match json_string_field_last(&line, "level") {
-                Some(l) => l,
-                None => continue,
+            let Some(level) = json_string_field_last(&line, "level") else {
+                continue;
             };
             let is_warning = level == "warning";
             let is_error = level.starts_with("error");
@@ -1259,21 +1297,18 @@ pub(crate) fn run_audit(
         }
     }
 
-    let status = match child.wait() {
-        Ok(s) => s,
-        Err(_) => {
-            return AuditResult {
-                warnings,
-                known_warnings,
-                errors: errors + 1,
-                exit_code: EXIT_FATAL,
-                fingerprints,
-                warning_files,
-                findings,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                slow: false,
-            };
-        }
+    let Ok(status) = child.wait() else {
+        return AuditResult {
+            warnings,
+            known_warnings,
+            errors: errors + 1,
+            exit_code: EXIT_FATAL,
+            fingerprints,
+            warning_files,
+            findings,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            slow: false,
+        };
     };
     let stderr_text = stderr_handle.join().unwrap_or_default();
     // Cargo's own stderr lines are escalated too. Its warnings (unused
@@ -1509,7 +1544,7 @@ pub(crate) fn run_audit(
         }
     }
 
-    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let slow = deadline_exceeded(elapsed_ms, opts.max_seconds);
     AuditResult {
         warnings,

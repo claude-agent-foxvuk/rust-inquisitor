@@ -9,7 +9,7 @@
 //!   2. Passive rustc-wrapper: cargo calls us as `rust-inquisitor <rustc> …`
 //!      (or with the explicit `--rustc-wrapper-mode` flag). rustc/clippy
 //!      diagnostics are re-labelled on the fly and warnings fail the build.
-//!      Enabled via $CARGO_HOME/config.toml (`build.rustc-wrapper`) — `rust-inquisitor install-passive` sets it up.
+//!      Enabled via $`CARGO_HOME/config.toml` (`build.rustc-wrapper`) — `rust-inquisitor install-passive` sets it up.
 //!   3. Passive cargo shim: the binary is named `cargo` and sits first in PATH —
 //!      every `cargo build|…` audits itself, no prefix needed.
 //!
@@ -45,8 +45,19 @@ mod helper;
 mod lang;
 mod setup;
 
-use destroyer::*;
-use helper::*;
+use destroyer::{
+    AuditOptions, exec_cargo, format_elapsed_ms, is_rustdoc_wrapper_invocation, maybe_crab,
+    run_audit, run_compiler_wrapper, run_rustdoc_wrapper,
+};
+use helper::{
+    autopsy_command, base_name, baseline_command, baseline_path_for, carpet_command, completions,
+    crab_command, customs_command, doctor, env_flag, env_max_seconds, file_command,
+    find_manifest_dir, fire_on_fail_hook, fix_command, grep_command, install_passive,
+    interrogate_command, is_compiler_wrapper_invocation, is_russian, kraken_command, load_baseline,
+    load_project_config, load_ratchet, map_command, pick, print_compass, print_help,
+    ratchet_command, ratchet_path_for, resolve_allow_warnings, resolve_github, resolve_real_cargo,
+    resolve_strict, sniff_command, uninstall_passive,
+};
 
 /// Warnings only, escalated to errors — blocked.
 const EXIT_BLOCKED_WARNINGS: i32 = 2;
@@ -61,6 +72,8 @@ const COMPILE_SUBCOMMANDS: &[&str] = &[
 
 // ---------- CLI (explicit mode and cargo shim) ----------
 
+// Top-level dispatch: mode detection plus every subcommand route.
+#[allow(clippy::too_many_lines)]
 fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let mut allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
     let mut strict = false;
@@ -109,26 +122,22 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                     return EXIT_BLOCKED_WARNINGS;
                 }
             }
-            "--max-seconds" => match argv.get(i + 1).and_then(|v| v.parse::<u64>().ok()) {
-                Some(v) => {
+            "--max-seconds" => {
+                if let Some(v) = argv.get(i + 1).and_then(|v| v.parse::<u64>().ok()) {
                     max_seconds = Some(v);
                     i += 2;
-                }
-                _ => {
+                } else {
                     eprintln!("[rust-inquisitor] usage: --max-seconds <seconds>");
                     return EXIT_BLOCKED_WARNINGS;
                 }
-            },
+            }
             _ if argv[i].starts_with("--max-seconds=") => {
-                match argv[i]["--max-seconds=".len()..].parse::<u64>() {
-                    Ok(v) => {
-                        max_seconds = Some(v);
-                        i += 1;
-                    }
-                    Err(_) => {
-                        eprintln!("[rust-inquisitor] usage: --max-seconds <seconds>");
-                        return EXIT_BLOCKED_WARNINGS;
-                    }
+                if let Ok(v) = argv[i]["--max-seconds=".len()..].parse::<u64>() {
+                    max_seconds = Some(v);
+                    i += 1;
+                } else {
+                    eprintln!("[rust-inquisitor] usage: --max-seconds <seconds>");
+                    return EXIT_BLOCKED_WARNINGS;
                 }
             }
             "--sarif" => {
@@ -189,7 +198,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
         return crab_command(&rest);
     }
     if sub == "kraken" {
-        return kraken_command(&rest, cargo_cmd, allow_warnings, github, sarif.clone());
+        return kraken_command(&rest, cargo_cmd, allow_warnings, github, sarif.as_ref());
     }
     if sub == "fix" && !is_shim {
         return fix_command(&rest, cargo_cmd, allow_warnings, github, sarif.clone());
@@ -287,6 +296,18 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
     let ratchet_allows = ratchet_ceiling.is_some_and(|c| audit.warnings <= c);
 
     if audit.errors > 0 {
+        const EPITAPHS_EN: [&str; 4] = [
+            "here lies a build, slain by its own errors",
+            "requiescat in pace, little compilation",
+            "it compiled bravely; it compiled once",
+            "ashes to ashes, errors to fatal",
+        ];
+        const EPITAPHS_RU: [&str; 4] = [
+            "здесь покоится сборка, сражённая собственными ошибками",
+            "покойся с миром, маленькая компиляция",
+            "она честно пыталась скомпилироваться",
+            "прах к праху, ошибки к fatal",
+        ];
         if is_russian() {
             eprintln!(
                 "[rust-inquisitor] 💀 FATAL ERROR: ошибок: {} — дальше не идём. \
@@ -300,18 +321,6 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 audit.errors, audit.warnings
             );
         }
-        const EPITAPHS_EN: [&str; 4] = [
-            "here lies a build, slain by its own errors",
-            "requiescat in pace, little compilation",
-            "it compiled bravely; it compiled once",
-            "ashes to ashes, errors to fatal",
-        ];
-        const EPITAPHS_RU: [&str; 4] = [
-            "здесь покоится сборка, сражённая собственными ошибками",
-            "покойся с миром, маленькая компиляция",
-            "она честно пыталась скомпилироваться",
-            "прах к праху, ошибки к fatal",
-        ];
         eprintln!(
             "🪦 {}",
             pick(
@@ -532,16 +541,15 @@ fn main() {
         };
 
     let cargo_cmd: PathBuf = if shim {
-        match resolve_real_cargo(&argv0_path) {
-            Some(p) => p,
-            None => {
-                if is_russian() {
-                    eprintln!("[rust-inquisitor] 💀 FATAL: не нашёл настоящий cargo в PATH");
-                } else {
-                    eprintln!("[rust-inquisitor] 💀 FATAL: could not find the real cargo in PATH");
-                }
-                std::process::exit(EXIT_FATAL);
+        if let Some(p) = resolve_real_cargo(&argv0_path) {
+            p
+        } else {
+            if is_russian() {
+                eprintln!("[rust-inquisitor] 💀 FATAL: не нашёл настоящий cargo в PATH");
+            } else {
+                eprintln!("[rust-inquisitor] 💀 FATAL: could not find the real cargo in PATH");
             }
+            std::process::exit(EXIT_FATAL);
         }
     } else {
         PathBuf::from("cargo")
@@ -553,6 +561,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::destroyer::{
+        AuditFinding, SarifEntry, annotation_escape_data, annotation_escape_prop, build_audit_args,
+        build_sarif, cargo_warning_message, crab_eat_plan, crab_roll, deadline_exceeded,
+        escalate_line, github_annotation, is_cargo_warning_summary, is_december_month,
+        is_self_nesting, panic_findings_in_line, sanitize_rustflags_value, strict_force_warn_flags,
+        transform_raw_diagnostic,
+    };
+    use crate::helper::{
+        JudgeDecision, Lang, PassiveMode, ProjectConfig, SHIM_MARKER, aggregate_sins,
+        allow_attr_of, append_shim_block, autopsy_groups, carpet_counts, civil_from_days,
+        compass_hint, completion_script, crab_original_path, diagnostic_fingerprint,
+        duplicate_packages, fnv1a64, grep_finding_matches, heat_bar, is_blanket_allow,
+        is_rustc_summary_diagnostic, json_escape, json_string_field, json_u32_field,
+        judge_decision, judge_groups, lang_from_list, lang_from_tag, parse_fixed_report,
+        parse_json_string_at, parse_metadata_packages, parse_passive_args,
+        parse_project_config_text, parse_ratchet, parse_ymd, path_matches, plan_wrapper_install,
+        remove_shim_block, remove_wrapper_lines, sniff_class, strict_from, ymd_expired,
+    };
 
     #[test]
     fn escalates_warning_and_error_lines() {
@@ -705,7 +731,7 @@ mod tests {
 
         let cfg2 = "[build]\nrustc-wrapper = \"/opt/bin/rust-inquisitor\"\nrustc-workspace-wrapper = \"/opt/bin/rust-inquisitor\"\nrustdoc = \"/opt/bin/rust-inquisitor\"\n";
         let plan2 = plan_wrapper_install(cfg2, exe);
-        assert!(plan2.todo.is_empty());
+        assert_eq!(plan2.todo, [] as [&str; 0]);
         assert_eq!(plan2.already.len(), 3);
         assert_eq!(plan2.text, cfg2, "idempotent: text unchanged");
 
@@ -905,8 +931,14 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1, "panic-unwrap");
         assert_eq!(hits[0].2, 16);
-        assert!(panic_findings_in_line("// foo.unwrap() in a comment", &pats).is_empty());
-        assert!(panic_findings_in_line("let y = foo.unwrap_or_default();", &pats).is_empty());
+        assert_eq!(
+            panic_findings_in_line("// foo.unwrap() in a comment", &pats),
+            [] as [(std::string::String, std::string::String, u32); 0]
+        );
+        assert_eq!(
+            panic_findings_in_line("let y = foo.unwrap_or_default();", &pats),
+            [] as [(std::string::String, std::string::String, u32); 0]
+        );
         assert_eq!(panic_findings_in_line("panic!(\"boom\")", &pats).len(), 1);
     }
 
@@ -1083,12 +1115,12 @@ mod tests {
     #[test]
     fn axe_fixed_report_parsing() {
         let sample = "   Compiling demo v0.1.0\nFixed src/main.rs (1 fix)\nFixed src/lib.rs (2 fixes)\nFixed src/main.rs (1 fix)\nwarning: unused\n";
-        let (files, fixes) = parse_fixed_report(sample);
+        let (touched, applied) = parse_fixed_report(sample);
         assert_eq!(
-            files,
+            touched,
             vec!["src/main.rs".to_string(), "src/lib.rs".to_string()]
         );
-        assert_eq!(fixes, 4);
+        assert_eq!(applied, 4);
         assert_eq!(parse_fixed_report("nothing fixed\n"), (Vec::new(), 0));
     }
 
@@ -1156,8 +1188,14 @@ mod tests {
                 vec!["1.0.0".to_string(), "2.0.0".to_string()]
             )]
         );
-        assert!(duplicate_packages(&[("a".to_string(), "1".to_string())]).is_empty());
-        assert!(parse_metadata_packages("{}").is_empty());
+        assert_eq!(
+            duplicate_packages(&[("a".to_string(), "1".to_string())]),
+            [] as [(std::string::String, std::vec::Vec<std::string::String>); 0]
+        );
+        assert_eq!(
+            parse_metadata_packages("{}"),
+            [] as [(std::string::String, std::string::String); 0]
+        );
 
         assert!(deadline_exceeded(10_001, Some(10)));
         assert!(!deadline_exceeded(10_000, Some(10)));

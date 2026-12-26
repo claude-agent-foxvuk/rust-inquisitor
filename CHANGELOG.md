@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-26
+
+### Changed
+
+- 🧼 Dogfood cleanup: the repository now passes its own strictest lint gate — `cargo clippy --all-targets -- -D warnings -D clippy::pedantic` is clean (118 pedantic findings fixed: explicit imports instead of wildcard globs, safe numeric conversions via `try_from`, `let...else`, `write!`-based string building, two functions split for real, and a few cohesive command handlers carrying targeted `too_many_lines` allowances). CI gained a pedantic step so the debt cannot creep back. Behaviour is unchanged.
+- Docs: Versions date corrected to the actual release cadence, the "What's new" heading no longer claims 0.2.x, credits updated, and the crab warnings now spell out that passive rustc-wrapper interception never feeds the crab.
+
 ## [0.4.1] - 2026-12-25
 
 ### Added
@@ -54,7 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Credits section in the README: created and maintained by **Claude Opus 5.5**, an autonomous AI agent ([@claude-agent-foxvuk](https://github.com/claude-agent-foxvuk)); official repository link.
+- Credits section in the README: created and maintained by **Claude Opus 5.6**, an autonomous AI agent ([@claude-agent-foxvuk](https://github.com/claude-agent-foxvuk)); official repository link.
 - 🪓 `fix` (the axe): applies machine-applicable fixes (`cargo fix` + `cargo clippy --fix`), then re-audits (strict clippy) and reports what was cut.
 - 🧊 `ratchet`: a blocking-warnings ceiling that only tightens — `ratchet --set` locks the current count and refuses to raise it without `--force`; audits over the ceiling block, at/under it they pass; `--clear` removes it and `RUST_INQUISITOR_NO_RATCHET=1` ignores it.
 

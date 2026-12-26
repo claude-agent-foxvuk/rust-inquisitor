@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 #[allow(unused_imports)]
 use std::process::Command;
 
-use crate::destroyer::*;
-use crate::helper::*;
+use crate::destroyer::{AuditFinding, AuditOptions, collect_rs_files, run_audit};
+use crate::helper::{
+    baseline_path_for, env_flag, find_manifest_dir, json_string_field, load_baseline,
+    load_project_config, pick, resolve_allow_warnings, resolve_github, resolve_strict,
+};
 use crate::{EXIT_BLOCKED_WARNINGS, EXIT_FATAL};
 
 /// Aggregate (file, known) warning sightings into per-file sin counts:
@@ -181,6 +184,8 @@ pub(crate) fn grep_finding_matches(
 /// shown (by lint code, by file, or by a word in the message). Matched
 /// unknown warnings block (exit 2); baseline-known ones are marked;
 /// project errors stay fatal (101) whatever the lens.
+// One cohesive command handler: parse args, do the action, print the verdict.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn grep_command(
     rest: &[String],
     cargo_cmd: &Path,
@@ -209,7 +214,7 @@ pub(crate) fn grep_command(
             if a == "--code" {
                 codes.push(v.clone());
             } else {
-                file_filter = v.clone();
+                file_filter.clone_from(v);
             }
             i += 2;
         } else if let Some(v) = a.strip_prefix("--code=") {
@@ -233,7 +238,7 @@ pub(crate) fn grep_command(
             audit_args.push(a.clone());
             i += 1;
         } else if query.is_empty() {
-            query = a.clone();
+            query.clone_from(a);
             i += 1;
         } else {
             query.push(' ');
@@ -622,7 +627,7 @@ pub(crate) fn carpet_command(rest: &[String]) -> i32 {
         )
     );
     for (file, total, blanket) in &rows {
-        eprintln!("  {:>3}  {} [blanket: {}]", total, file, blanket);
+        eprintln!("  {total:>3}  {file} [blanket: {blanket}]");
     }
     eprintln!(
         "{}",
@@ -719,7 +724,7 @@ pub(crate) fn file_command(
         return 0;
     }
     for (file, b, k) in &rows {
-        eprintln!("  {} [blocking: {}, known: {}]", file, b, k);
+        eprintln!("  {file} [blocking: {b}, known: {k}]");
     }
     eprintln!(
         "{}",

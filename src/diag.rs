@@ -117,7 +117,7 @@ pub(crate) fn json_escape(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
             }
             c => out.push(c),
         }
@@ -129,6 +129,6 @@ pub(crate) fn json_u32_field(line: &str, field: &str) -> Option<u32> {
     let pat = format!("\"{field}\":");
     let idx = line.find(&pat)?;
     let after = &line[idx + pat.len()..];
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
 }

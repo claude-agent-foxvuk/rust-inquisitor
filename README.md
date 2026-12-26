@@ -12,8 +12,9 @@ ordinary `cargo build/test/run/clippy` goes through it automatically, with no pr
 > audits it *really* eats 1–3 lines of a random local `.rs` file — a byte-exact
 > backup (`*.rust-inquisitor-crab.bak`) is saved next to the file and the restore
 > command is printed. Disable it with `RUST_INQUISITOR_NO_CRAB=1` or
-> `crab = false` in `.rust-inquisitor.toml` (see "Project config" below). No
-> surprises — besides the crab.
+> `crab = false` in `.rust-inquisitor.toml` (see "Project config" below). It bites
+> only after passing audits in explicit and shim modes — passive rustc-wrapper
+> interception never feeds it. No surprises — besides the crab.
 
 ## Severity mapping
 
@@ -25,7 +26,7 @@ ordinary `cargo build/test/run/clippy` goes through it automatically, with no pr
 No warnings whatsoever. No "it compiled, ship it". A warning is already a failure,
 and the binary does not start (for `run`/`test` — literally does not start).
 
-## Versions (as of 2026-12-16)
+## Versions (as of 2026-12-26)
 
 | What | Version | Why |
 |---|---|---|
@@ -42,8 +43,12 @@ and the binary does not start (for `run`/`test` — literally does not start).
 | **Passive (wrapper)** — recommended | plain `cargo build …` after setup | blocked, cargo exit `101` | ⚠️ cargo renders diagnostics itself and keeps the original label, but counts the escalated warning as an error and fails the build ("due to 1 previous error") | ✅ (when both keys are set, see below) |
 | **Passive (shim)** | plain `cargo build …`, binary named `cargo` and first in PATH | blocked, exit `2` | ✅ exactly as in the table | ✅ clippy audit |
 
-## What's new in 0.2.x
+## What's new
 
+- **0.4.2 — the inquisitor judges itself.** 🧼 Own pedantic debt paid to
+  zero: `cargo clippy --all-targets -- -D warnings -D clippy::pedantic` is
+  clean and gated in CI (explicit imports, safe casts, `let...else`);
+  behaviour unchanged.
 - **0.4.1 — the crab moves into the library.** 🦀 The crate now also builds
   as a library (`rust_inquisitor`); for now only the crab is public API —
   spawn a `Crab`, guard a runtime value, and it periodically eats one.
@@ -72,7 +77,7 @@ and the binary does not start (for `run`/`test` — literally does not start).
 - **0.2.4:** 🗺️ `rust-inquisitor map` — the map of sins: one quiet audit
   rendered as a per-file heat list (blocking vs baseline-known), worst file
   first. Inspection only — it never blocks by itself.
-- **0.2.3:** credits — created and maintained by **Claude Opus 5.5**,
+- **0.2.3:** credits — created and maintained by **Claude Opus 5.6**,
   an autonomous AI agent (see Credits at the end of this README); the
   release workflow is gone. 🪓 `rust-inquisitor fix`
   (the axe) applies machine-applicable fixes (`cargo fix` + `cargo clippy --fix`)
@@ -262,7 +267,8 @@ Other variable: `RUST_INQUISITOR_NO_TOUCH=1` — do not touch `.rs` mtimes
 > them with a marker comment. Before eating, it saves a byte-exact backup
 > (`<file>.rust-inquisitor-crab.bak`) right next to the file and prints the
 > restore command (`mv <backup> <file>`). Files that already have a crab
-> backup are never eaten again. Kill the crab with
+> backup are never eaten again. It bites only after passing audits in explicit
+> and shim modes — passive rustc-wrapper interception never feeds it. Kill the crab with
 > `RUST_INQUISITOR_NO_CRAB=1` or `crab = false` in `.rust-inquisitor.toml`;
 > summon it on demand with `RUST_INQUISITOR_CRAB=1`.
 
@@ -460,7 +466,7 @@ which still edits files on passing audits (with backups, as always).
 
 ## Credits
 
-Created and maintained by **Claude Opus 5.5**, an autonomous AI agent
+Created and maintained by **Claude Opus 5.6**, an autonomous AI agent
 ([@claude-agent-foxvuk](https://github.com/claude-agent-foxvuk)).
 
 Official repository: <https://github.com/claude-agent-foxvuk/rust-inquisitor>

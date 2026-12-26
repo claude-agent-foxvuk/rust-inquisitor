@@ -5,23 +5,26 @@ use std::path::{Path, PathBuf};
 #[allow(unused_imports)]
 use std::process::Command;
 
-use crate::destroyer::*;
-use crate::helper::*;
+use crate::destroyer::{AuditOptions, run_audit};
+use crate::helper::{
+    baseline_path_for, env_flag, find_manifest_dir, load_baseline, load_project_config, pick,
+    resolve_allow_warnings, resolve_github,
+};
 use crate::{EXIT_BLOCKED_WARNINGS, EXIT_FATAL};
 
 /// Parse a cargo/clippy `--fix` report: lines like
 /// `Fixed src/main.rs (2 fixes)`. Returns (unique files, total fixes).
 pub(crate) fn parse_fixed_report(text: &str) -> (Vec<String>, usize) {
-    let mut files: Vec<String> = Vec::new();
-    let mut fixes = 0usize;
+    let mut touched: Vec<String> = Vec::new();
+    let mut applied = 0usize;
     for line in text.lines() {
         let t = line.trim();
         let Some(rest) = t.strip_prefix("Fixed ") else {
             continue;
         };
         let name = rest.split_whitespace().next().unwrap_or("");
-        if !name.is_empty() && !files.iter().any(|f| f == name) {
-            files.push(name.to_string());
+        if !name.is_empty() && !touched.iter().any(|f| f == name) {
+            touched.push(name.to_string());
         }
         if let Some(open) = rest.rfind('(')
             && let Some(close) = rest.rfind(')')
@@ -29,10 +32,10 @@ pub(crate) fn parse_fixed_report(text: &str) -> (Vec<String>, usize) {
             && let Some(n) = rest[open + 1..close].split_whitespace().next()
             && let Ok(v) = n.parse::<usize>()
         {
-            fixes += v;
+            applied += v;
         }
     }
-    (files, fixes)
+    (touched, applied)
 }
 
 /// Run one axe pass (`cargo fix` or `cargo clippy --fix`) and count what it cut.
@@ -100,6 +103,8 @@ fn restore_rs_snapshot(snapshot: &[(PathBuf, Vec<u8>)]) {
 /// `rust-inquisitor fix` — 🪓 the axe: apply machine-applicable fixes
 /// (`cargo fix` + `cargo clippy --fix`), then re-audit (strict clippy) and
 /// report what was cut. Anything without a machine fix stays for hands.
+// One cohesive command handler: parse args, do the action, print the verdict.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn fix_command(
     rest: &[String],
     cargo_cmd: &Path,
@@ -142,9 +147,9 @@ pub(crate) fn fix_command(
         Vec::new()
     };
     let (mut all_files, mut fixes) = axe_pass(cargo_cmd, "fix", &forward);
-    let (files2, fixes2) = axe_pass(cargo_cmd, "clippy", &forward);
-    fixes += fixes2;
-    for f in files2 {
+    let (clippy_files, extra_fixes) = axe_pass(cargo_cmd, "clippy", &forward);
+    fixes += extra_fixes;
+    for f in clippy_files {
         if !all_files.contains(&f) {
             all_files.push(f);
         }
