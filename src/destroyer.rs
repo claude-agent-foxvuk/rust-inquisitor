@@ -738,20 +738,54 @@ pub(crate) fn maybe_crab(manifest_dir: &Path) {
 // ---------- project config (.rust-inquisitor.toml) ----------
 
 // ---------- audit ----------
-// Options bag mirroring the CLI/env/config flags one-to-one.
-#[allow(clippy::struct_excessive_bools)]
-pub(crate) struct AuditOptions {
+/// How an audit behaves: forgiveness, noise level, strictness.
+pub(crate) struct AuditMode {
     pub(crate) allow_warnings: bool,
     pub(crate) quiet: bool,
     pub(crate) strict: bool,
+}
+/// How findings are reported back: GitHub annotations and the SARIF file.
+pub(crate) struct AuditReport {
     pub(crate) github: bool,
     pub(crate) sarif: Option<PathBuf>,
-    /// Unsafe ban switch (the campaign default is on; env/config may veto).
+}
+/// Police settings: the unsafe ban switch (campaign default on;
+/// env/config may veto) and the panic-police profile override.
+pub(crate) struct AuditPolice {
     pub(crate) no_unsafe: bool,
-    /// Profile override for the panic police (mercy/cruel), if any.
     pub(crate) panic_override: Option<bool>,
+}
+/// Everything one audit needs, mirroring the CLI/env/config flags.
+pub(crate) struct AuditOptions {
+    pub(crate) mode: AuditMode,
+    pub(crate) report: AuditReport,
+    pub(crate) police: AuditPolice,
     /// Stopwatch limit in seconds (None = no limit).
     pub(crate) max_seconds: Option<u64>,
+}
+/// The standard quiet-audit options most inspection commands share.
+#[must_use]
+pub(crate) fn quiet_audit_options(
+    allow_warnings: bool,
+    github: bool,
+    strict: bool,
+) -> AuditOptions {
+    AuditOptions {
+        mode: AuditMode {
+            allow_warnings,
+            quiet: true,
+            strict,
+        },
+        report: AuditReport {
+            github,
+            sarif: None,
+        },
+        police: AuditPolice {
+            no_unsafe: true,
+            panic_override: None,
+        },
+        max_seconds: None,
+    }
 }
 /// One finding of an audit, kept for the loupe (`grep`): what, where, and
 /// whether the baseline already knows it.
@@ -1082,34 +1116,37 @@ pub(crate) fn build_sarif(entries: &[SarifEntry]) -> String {
     out.push_str("]}]}\n");
     out
 }
-// The audit pipeline itself: spawn, stream, parse, count, report.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn run_audit(
-    sub: &str,
-    rest: &[String],
-    opts: &AuditOptions,
-    cargo_cmd: &Path,
-    baseline: Option<&std::collections::HashSet<String>>,
-) -> AuditResult {
-    let started = std::time::Instant::now();
-    let (audit_sub, audit_args) = build_audit_args(sub, rest, opts.strict);
-
-    if !env_flag("RUST_INQUISITOR_NO_TOUCH") {
-        let dir = find_manifest_dir(rest);
-        touch_local_sources(&dir);
+fn fatal_audit_result() -> AuditResult {
+    AuditResult {
+        warnings: 0,
+        known_warnings: 0,
+        errors: 0,
+        exit_code: EXIT_FATAL,
+        fingerprints: Vec::new(),
+        warning_files: Vec::new(),
+        findings: Vec::new(),
+        elapsed_ms: 0,
+        slow: false,
     }
+}
 
+fn spawn_audit_child(
+    audit_sub: &str,
+    audit_args: &[String],
+    strict: bool,
+    cargo_cmd: &Path,
+) -> Option<std::process::Child> {
     let mut audit_cmd = Command::new(cargo_cmd);
     audit_cmd
-        .arg(&audit_sub)
-        .args(&audit_args)
+        .arg(audit_sub)
+        .args(audit_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Sanitize inherited flags first (`-A warnings`, `--cap-lints ...`).
     if let Some((name, value)) = sanitized_rustflags_env() {
         audit_cmd.env(name, value);
     }
-    if opts.strict {
+    if strict {
         let (name, value) = strict_rustflags_env(audit_sub == "clippy");
         audit_cmd.env(&name, value);
         // strict_rustflags_env prefers CARGO_ENCODED_RUSTFLAGS; if the plain
@@ -1126,7 +1163,7 @@ pub(crate) fn run_audit(
     // into opaque 101s and make `baseline` unusable); it passes its
     // diagnostics through and the audit judges them.
     audit_cmd.env("RUST_INQUISITOR_ALLOW_WARNINGS", "1");
-    let mut child = match audit_cmd.spawn() {
+    let child = match audit_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             if is_russian() {
@@ -1134,399 +1171,23 @@ pub(crate) fn run_audit(
             } else {
                 eprintln!("[rust-inquisitor] 💀 FATAL: failed to launch cargo: {e}");
             }
-            return AuditResult {
-                warnings: 0,
-                known_warnings: 0,
-                errors: 0,
-                exit_code: EXIT_FATAL,
-                fingerprints: Vec::new(),
-                warning_files: Vec::new(),
-                findings: Vec::new(),
-                elapsed_ms: 0,
-                slow: false,
-            };
+            return None;
         }
     };
+    Some(child)
+}
+fn take_stderr_reader(child: &mut std::process::Child) -> Option<std::thread::JoinHandle<String>> {
+    let mut stderr = child.stderr.take()?;
+    Some(thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf);
+        buf
+    }))
+}
 
-    let Some(mut stderr) = child.stderr.take() else {
-        return AuditResult {
-            warnings: 0,
-            known_warnings: 0,
-            errors: 0,
-            exit_code: EXIT_FATAL,
-            fingerprints: Vec::new(),
-            warning_files: Vec::new(),
-            findings: Vec::new(),
-            elapsed_ms: 0,
-            slow: false,
-        };
-    };
-    let stderr_handle = {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = stderr.read_to_string(&mut buf);
-            buf
-        })
-    };
-
-    let mut warnings = 0usize;
-    let mut known_warnings = 0usize;
-    let mut errors = 0usize;
-    let mut fingerprints: Vec<String> = Vec::new();
-    let mut warning_files: Vec<(String, bool)> = Vec::new();
-    let mut findings: Vec<AuditFinding> = Vec::new();
-    let mut seen_fingerprints: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Diagnostics are buffered: stderr ("Checking…") is printed first, like cargo.
-    let mut diagnostics: Vec<String> = Vec::new();
-    let mut annotations: Vec<String> = Vec::new();
-    let mut sarif_entries: Vec<SarifEntry> = Vec::new();
-
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            if !line.contains("compiler-message") {
-                continue; // compiler-artifact / build-script-executed etc. — silently skipped
-            }
-            let Some(level) = json_string_field_last(&line, "level") else {
-                continue;
-            };
-            let is_warning = level == "warning";
-            let is_error = level.starts_with("error");
-            if !is_warning && !is_error {
-                continue; // note/help already live inside the main diagnostic's rendered text
-            }
-            let mut known = false;
-            let mut fp = String::new();
-            let file_name = json_string_field(&line, "file_name").unwrap_or_default();
-            if is_warning {
-                fp = diagnostic_fingerprint(
-                    "warning",
-                    &diagnostic_code(&line),
-                    &file_name,
-                    &json_string_field_last(&line, "message").unwrap_or_default(),
-                );
-                known = baseline.is_some_and(|set| set.contains(&fp));
-            }
-            let effective_allow = opts.allow_warnings || known;
-            let msg = json_string_field_last(&line, "message").unwrap_or_default();
-            let text = match json_string_field(&line, "rendered") {
-                Some(rendered) if !rendered.is_empty() => {
-                    escalate_rendered(&rendered, effective_allow)
-                }
-                _ => {
-                    let label = if is_error {
-                        "fatal error"
-                    } else if effective_allow {
-                        "warning"
-                    } else {
-                        "error"
-                    };
-                    format!("{label}: {msg}\n")
-                }
-            };
-            // --all-targets compiles some crates twice (bin + its test
-            // harness): an identical repeated diagnostic counts once.
-            if seen_texts.insert(text.clone()) {
-                diagnostics.push(text);
-                findings.push(AuditFinding {
-                    code: diagnostic_code(&line),
-                    file: file_name.clone(),
-                    line: json_u32_field(&line, "line_start"),
-                    col: json_u32_field(&line, "column_start"),
-                    message: msg.lines().next().unwrap_or("").to_string(),
-                    fingerprint: fp.clone(),
-                    known,
-                    is_error,
-                });
-                if opts.github {
-                    let severity = if is_error || !effective_allow {
-                        "error"
-                    } else {
-                        "warning"
-                    };
-                    annotations.push(github_annotation(
-                        severity,
-                        &json_string_field(&line, "file_name").unwrap_or_default(),
-                        json_u32_field(&line, "line_start"),
-                        json_u32_field(&line, "column_start"),
-                        msg.lines().next().unwrap_or(""),
-                    ));
-                }
-                if opts.sarif.is_some() {
-                    let code = diagnostic_code(&line);
-                    let rule = if code.is_empty() {
-                        if is_error {
-                            "rustc-error"
-                        } else {
-                            "rustc-warning"
-                        }
-                        .to_string()
-                    } else {
-                        code
-                    };
-                    sarif_entries.push(SarifEntry {
-                        rule,
-                        level: if is_error || !effective_allow {
-                            "error"
-                        } else {
-                            "warning"
-                        },
-                        message: msg.lines().next().unwrap_or("").to_string(),
-                        file: json_string_field(&line, "file_name").unwrap_or_default(),
-                        line: json_u32_field(&line, "line_start"),
-                        col: json_u32_field(&line, "column_start"),
-                    });
-                }
-                if is_warning {
-                    if known {
-                        known_warnings += 1;
-                    } else {
-                        warnings += 1;
-                    }
-                    warning_files.push((file_name, known));
-                    seen_fingerprints.insert(fp.clone());
-                    fingerprints.push(fp);
-                } else {
-                    errors += 1;
-                }
-            }
-        }
-    }
-
-    let Ok(status) = child.wait() else {
-        return AuditResult {
-            warnings,
-            known_warnings,
-            errors: errors + 1,
-            exit_code: EXIT_FATAL,
-            fingerprints,
-            warning_files,
-            findings,
-            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            slow: false,
-        };
-    };
-    let stderr_text = stderr_handle.join().unwrap_or_default();
-    // Cargo's own stderr lines are escalated too. Its warnings (unused
-    // manifest keys, `cargo::warning=` from build scripts, future-incompat
-    // notices) count exactly like compiler warnings — summary lines that
-    // merely repeat the JSON diagnostics are skipped, as are duplicates.
-    for line in stderr_text.lines() {
-        let trimmed = line.trim_start();
-        let mut effective_allow = opts.allow_warnings;
-        if trimmed.starts_with("warning:") && !is_cargo_warning_summary(trimmed) {
-            let cmsg = cargo_warning_message(trimmed);
-            let fp = diagnostic_fingerprint("warning", "", "", &cmsg);
-            let known = baseline.is_some_and(|set| set.contains(&fp));
-            effective_allow = opts.allow_warnings || known;
-            if seen_fingerprints.insert(fp.clone()) {
-                if known {
-                    known_warnings += 1;
-                } else {
-                    warnings += 1;
-                }
-                fingerprints.push(fp.clone());
-                warning_files.push((String::new(), known));
-                findings.push(AuditFinding {
-                    code: String::new(),
-                    file: String::new(),
-                    line: None,
-                    col: None,
-                    message: cmsg.clone(),
-                    fingerprint: fp.clone(),
-                    known,
-                    is_error: false,
-                });
-                if opts.github {
-                    let severity = if effective_allow { "warning" } else { "error" };
-                    annotations.push(github_annotation(severity, "", None, None, &cmsg));
-                }
-                if opts.sarif.is_some() {
-                    sarif_entries.push(SarifEntry {
-                        rule: "cargo-warning".to_string(),
-                        level: if effective_allow { "warning" } else { "error" },
-                        message: cmsg.clone(),
-                        file: String::new(),
-                        line: None,
-                        col: None,
-                    });
-                }
-            }
-        }
-        if !opts.quiet {
-            eprintln!("{}", escalate_line(line, effective_allow));
-        }
-    }
-    if !opts.quiet {
-        for d in &diagnostics {
-            eprint!("{d}");
-        }
-        if opts.github {
-            for a in &annotations {
-                eprint!("{a}");
-            }
-        }
-    }
-
-    // Panic police: judge source-scan findings exactly like compiler
-    // warnings — same counters, baseline fingerprints, annotations, SARIF.
-    {
-        let manifest_dir = find_manifest_dir(rest);
-        let (_, pcfg) = load_project_config(&manifest_dir);
-        let police_on = match opts.panic_override {
-            Some(v) => v,
-            None => {
-                !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE") && pcfg.panic_police.unwrap_or(true)
-            }
-        };
-        if police_on {
-            let patterns = panic_patterns_resolved(&pcfg);
-            for finding in scan_panic_patterns(&manifest_dir, &patterns) {
-                let fp = diagnostic_fingerprint(
-                    "warning",
-                    &finding.code,
-                    &finding.file_rel,
-                    &finding.message,
-                );
-                if !seen_fingerprints.insert(fp.clone()) {
-                    continue;
-                }
-                let known = baseline.is_some_and(|set| set.contains(&fp));
-                if known {
-                    known_warnings += 1;
-                } else {
-                    warnings += 1;
-                }
-                fingerprints.push(fp.clone());
-                warning_files.push((finding.file_rel.clone(), known));
-                findings.push(AuditFinding {
-                    code: finding.code.clone(),
-                    file: finding.file_rel.clone(),
-                    line: Some(finding.line_no),
-                    col: Some(finding.col),
-                    message: finding.message.clone(),
-                    fingerprint: fp.clone(),
-                    known,
-                    is_error: false,
-                });
-                if !opts.quiet {
-                    if opts.github {
-                        let severity = if known || opts.allow_warnings {
-                            "warning"
-                        } else {
-                            "error"
-                        };
-                        eprint!(
-                            "{}",
-                            github_annotation(
-                                severity,
-                                &finding.file_rel,
-                                Some(finding.line_no),
-                                Some(finding.col),
-                                &finding.message,
-                            )
-                        );
-                    }
-                    if !known {
-                        eprintln!(
-                            "error: {}\n  --> {}:{}:{}",
-                            finding.message, finding.file_rel, finding.line_no, finding.col
-                        );
-                    }
-                }
-                if opts.sarif.is_some() {
-                    sarif_entries.push(SarifEntry {
-                        rule: finding.code.clone(),
-                        level: "warning",
-                        message: finding.message.clone(),
-                        file: finding.file_rel.clone(),
-                        line: Some(finding.line_no),
-                        col: Some(finding.col),
-                    });
-                }
-            }
-        }
-    }
-
-    // Unsafe ban (on by default): judge unsafe blocks exactly like warnings.
-    if opts.no_unsafe {
-        let manifest_dir = find_manifest_dir(rest);
-        let (_, pcfg) = load_project_config(&manifest_dir);
-        let unsafe_on = !env_flag("RUST_INQUISITOR_NO_UNSAFE") && pcfg.no_unsafe.unwrap_or(true);
-        if unsafe_on {
-            for finding in scan_unsafe_blocks(&manifest_dir) {
-                let fp = diagnostic_fingerprint(
-                    "warning",
-                    &finding.code,
-                    &finding.file_rel,
-                    &finding.message,
-                );
-                if !seen_fingerprints.insert(fp.clone()) {
-                    continue;
-                }
-                let known = baseline.is_some_and(|set| set.contains(&fp));
-                if known {
-                    known_warnings += 1;
-                } else {
-                    warnings += 1;
-                }
-                fingerprints.push(fp.clone());
-                warning_files.push((finding.file_rel.clone(), known));
-                findings.push(AuditFinding {
-                    code: finding.code.clone(),
-                    file: finding.file_rel.clone(),
-                    line: Some(finding.line_no),
-                    col: Some(finding.col),
-                    message: finding.message.clone(),
-                    fingerprint: fp.clone(),
-                    known,
-                    is_error: false,
-                });
-                if !opts.quiet {
-                    if opts.github {
-                        let severity = if known || opts.allow_warnings {
-                            "warning"
-                        } else {
-                            "error"
-                        };
-                        eprint!(
-                            "{}",
-                            github_annotation(
-                                severity,
-                                &finding.file_rel,
-                                Some(finding.line_no),
-                                Some(finding.col),
-                                &finding.message,
-                            )
-                        );
-                    }
-                    if !known {
-                        eprintln!(
-                            "error: {}\n  --> {}:{}:{}",
-                            finding.message, finding.file_rel, finding.line_no, finding.col
-                        );
-                    }
-                }
-                if opts.sarif.is_some() {
-                    sarif_entries.push(SarifEntry {
-                        rule: finding.code.clone(),
-                        level: "warning",
-                        message: finding.message.clone(),
-                        file: finding.file_rel.clone(),
-                        line: Some(finding.line_no),
-                        col: Some(finding.col),
-                    });
-                }
-            }
-        }
-    }
-
-    if let Some(sarif_path) = &opts.sarif {
-        let report = build_sarif(&sarif_entries);
+fn write_sarif_report(opts: &AuditOptions, entries: &[SarifEntry]) {
+    if let Some(sarif_path) = &opts.report.sarif {
+        let report = build_sarif(entries);
         if let Err(e) = std::fs::write(sarif_path, report) {
             eprintln!(
                 "{}",
@@ -1543,17 +1204,373 @@ pub(crate) fn run_audit(
             );
         }
     }
+}
 
+/// Mutable streaming state of one audit: counters, dedup sets, and the
+/// buffered diagnostics/annotations/SARIF entries collected while the
+/// child runs.
+#[derive(Default)]
+struct AuditStream {
+    warnings: usize,
+    known_warnings: usize,
+    errors: usize,
+    fingerprints: Vec<String>,
+    warning_files: Vec<(String, bool)>,
+    findings: Vec<AuditFinding>,
+    seen_fingerprints: std::collections::HashSet<String>,
+    seen_texts: std::collections::HashSet<String>,
+    diagnostics: Vec<String>,
+    annotations: Vec<String>,
+    sarif_entries: Vec<SarifEntry>,
+}
+
+impl AuditStream {
+    fn process_stdout(
+        &mut self,
+        stdout: std::process::ChildStdout,
+        opts: &AuditOptions,
+        baseline: Option<&std::collections::HashSet<String>>,
+    ) {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            self.process_stdout_line(&line, opts, baseline);
+        }
+    }
+
+    fn process_stdout_line(
+        &mut self,
+        line: &str,
+        opts: &AuditOptions,
+        baseline: Option<&std::collections::HashSet<String>>,
+    ) {
+        if !line.contains("compiler-message") {
+            return;
+        }
+        let Some(level) = json_string_field_last(line, "level") else {
+            return;
+        };
+        let is_warning = level == "warning";
+        let is_error = level.starts_with("error");
+        if !is_warning && !is_error {
+            return; // note/help already live inside the main diagnostic's rendered text
+        }
+        let mut known = false;
+        let mut fp = String::new();
+        let file_name = json_string_field(line, "file_name").unwrap_or_default();
+        if is_warning {
+            fp = diagnostic_fingerprint(
+                "warning",
+                &diagnostic_code(line),
+                &file_name,
+                &json_string_field_last(line, "message").unwrap_or_default(),
+            );
+            known = baseline.is_some_and(|set| set.contains(&fp));
+        }
+        let effective_allow = opts.mode.allow_warnings || known;
+        let msg = json_string_field_last(line, "message").unwrap_or_default();
+        let text = match json_string_field(line, "rendered") {
+            Some(rendered) if !rendered.is_empty() => escalate_rendered(&rendered, effective_allow),
+            _ => {
+                let label = if is_error {
+                    "fatal error"
+                } else if effective_allow {
+                    "warning"
+                } else {
+                    "error"
+                };
+                format!("{label}: {msg}\n")
+            }
+        };
+        // --all-targets compiles some crates twice (bin + its test
+        // harness): an identical repeated diagnostic counts once.
+        if self.seen_texts.insert(text.clone()) {
+            self.diagnostics.push(text);
+            self.findings.push(AuditFinding {
+                code: diagnostic_code(line),
+                file: file_name.clone(),
+                line: json_u32_field(line, "line_start"),
+                col: json_u32_field(line, "column_start"),
+                message: msg.lines().next().unwrap_or("").to_string(),
+                fingerprint: fp.clone(),
+                known,
+                is_error,
+            });
+            self.report_stdout_finding(line, is_error, effective_allow, &msg, opts);
+            if is_warning {
+                if known {
+                    self.known_warnings += 1;
+                } else {
+                    self.warnings += 1;
+                }
+                self.warning_files.push((file_name, known));
+                self.seen_fingerprints.insert(fp.clone());
+                self.fingerprints.push(fp);
+            } else {
+                self.errors += 1;
+            }
+        }
+    }
+
+    fn report_stdout_finding(
+        &mut self,
+        line: &str,
+        is_error: bool,
+        effective_allow: bool,
+        msg: &str,
+        opts: &AuditOptions,
+    ) {
+        if opts.report.github {
+            let severity = if is_error || !effective_allow {
+                "error"
+            } else {
+                "warning"
+            };
+            self.annotations.push(github_annotation(
+                severity,
+                &json_string_field(line, "file_name").unwrap_or_default(),
+                json_u32_field(line, "line_start"),
+                json_u32_field(line, "column_start"),
+                msg.lines().next().unwrap_or(""),
+            ));
+        }
+        if opts.report.sarif.is_some() {
+            let code = diagnostic_code(line);
+            let rule = if code.is_empty() {
+                if is_error {
+                    "rustc-error"
+                } else {
+                    "rustc-warning"
+                }
+                .to_string()
+            } else {
+                code
+            };
+            self.sarif_entries.push(SarifEntry {
+                rule,
+                level: if is_error || !effective_allow {
+                    "error"
+                } else {
+                    "warning"
+                },
+                message: msg.lines().next().unwrap_or("").to_string(),
+                file: json_string_field(line, "file_name").unwrap_or_default(),
+                line: json_u32_field(line, "line_start"),
+                col: json_u32_field(line, "column_start"),
+            });
+        }
+    }
+
+    fn process_stderr_text(
+        &mut self,
+        stderr_text: &str,
+        opts: &AuditOptions,
+        baseline: Option<&std::collections::HashSet<String>>,
+    ) {
+        for line in stderr_text.lines() {
+            let trimmed = line.trim_start();
+            let mut effective_allow = opts.mode.allow_warnings;
+            if trimmed.starts_with("warning:") && !is_cargo_warning_summary(trimmed) {
+                let cmsg = cargo_warning_message(trimmed);
+                let fp = diagnostic_fingerprint("warning", "", "", &cmsg);
+                let known = baseline.is_some_and(|set| set.contains(&fp));
+                effective_allow = opts.mode.allow_warnings || known;
+                if self.seen_fingerprints.insert(fp.clone()) {
+                    if known {
+                        self.known_warnings += 1;
+                    } else {
+                        self.warnings += 1;
+                    }
+                    self.fingerprints.push(fp.clone());
+                    self.warning_files.push((String::new(), known));
+                    self.findings.push(AuditFinding {
+                        code: String::new(),
+                        file: String::new(),
+                        line: None,
+                        col: None,
+                        message: cmsg.clone(),
+                        fingerprint: fp.clone(),
+                        known,
+                        is_error: false,
+                    });
+                    if opts.report.github {
+                        let severity = if effective_allow { "warning" } else { "error" };
+                        self.annotations
+                            .push(github_annotation(severity, "", None, None, &cmsg));
+                    }
+                    if opts.report.sarif.is_some() {
+                        self.sarif_entries.push(SarifEntry {
+                            rule: "cargo-warning".to_string(),
+                            level: if effective_allow { "warning" } else { "error" },
+                            message: cmsg.clone(),
+                            file: String::new(),
+                            line: None,
+                            col: None,
+                        });
+                    }
+                }
+            }
+            if !opts.mode.quiet {
+                eprintln!("{}", escalate_line(line, effective_allow));
+            }
+        }
+    }
+
+    /// Judge one source-scan finding (panic police / unsafe ban) exactly
+    /// like a compiler warning: fingerprint, counters, finding, output.
+    fn judge_scan_finding(
+        &mut self,
+        finding: &PanicFinding,
+        opts: &AuditOptions,
+        baseline: Option<&std::collections::HashSet<String>>,
+    ) {
+        let fp = diagnostic_fingerprint(
+            "warning",
+            &finding.code,
+            &finding.file_rel,
+            &finding.message,
+        );
+        if !self.seen_fingerprints.insert(fp.clone()) {
+            return;
+        }
+        let known = baseline.is_some_and(|set| set.contains(&fp));
+        if known {
+            self.known_warnings += 1;
+        } else {
+            self.warnings += 1;
+        }
+        self.fingerprints.push(fp.clone());
+        self.warning_files.push((finding.file_rel.clone(), known));
+        self.findings.push(AuditFinding {
+            code: finding.code.clone(),
+            file: finding.file_rel.clone(),
+            line: Some(finding.line_no),
+            col: Some(finding.col),
+            message: finding.message.clone(),
+            fingerprint: fp.clone(),
+            known,
+            is_error: false,
+        });
+        if !opts.mode.quiet {
+            if opts.report.github {
+                let severity = if known || opts.mode.allow_warnings {
+                    "warning"
+                } else {
+                    "error"
+                };
+                eprint!(
+                    "{}",
+                    github_annotation(
+                        severity,
+                        &finding.file_rel,
+                        Some(finding.line_no),
+                        Some(finding.col),
+                        &finding.message,
+                    )
+                );
+            }
+            if !known {
+                eprintln!(
+                    "error: {}\n  --> {}:{}:{}",
+                    finding.message, finding.file_rel, finding.line_no, finding.col
+                );
+            }
+        }
+        if opts.report.sarif.is_some() {
+            self.sarif_entries.push(SarifEntry {
+                rule: finding.code.clone(),
+                level: "warning",
+                message: finding.message.clone(),
+                file: finding.file_rel.clone(),
+                line: Some(finding.line_no),
+                col: Some(finding.col),
+            });
+        }
+    }
+}
+
+pub(crate) fn run_audit(
+    sub: &str,
+    rest: &[String],
+    opts: &AuditOptions,
+    cargo_cmd: &Path,
+    baseline: Option<&std::collections::HashSet<String>>,
+) -> AuditResult {
+    let started = std::time::Instant::now();
+    let (audit_sub, audit_args) = build_audit_args(sub, rest, opts.mode.strict);
+    if !env_flag("RUST_INQUISITOR_NO_TOUCH") {
+        let dir = find_manifest_dir(rest);
+        touch_local_sources(&dir);
+    }
+    let Some(mut child) = spawn_audit_child(&audit_sub, &audit_args, opts.mode.strict, cargo_cmd)
+    else {
+        return fatal_audit_result();
+    };
+    let Some(stderr_handle) = take_stderr_reader(&mut child) else {
+        return fatal_audit_result();
+    };
+    let mut stream = AuditStream::default();
+    if let Some(stdout) = child.stdout.take() {
+        stream.process_stdout(stdout, opts, baseline);
+    }
+    let Ok(status) = child.wait() else {
+        return AuditResult {
+            warnings: stream.warnings,
+            known_warnings: stream.known_warnings,
+            errors: stream.errors + 1,
+            exit_code: EXIT_FATAL,
+            fingerprints: stream.fingerprints,
+            warning_files: stream.warning_files,
+            findings: stream.findings,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            slow: false,
+        };
+    };
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+    // Cargo's own stderr lines are escalated too (see process_stderr_text).
+    stream.process_stderr_text(&stderr_text, opts, baseline);
+    if !opts.mode.quiet {
+        for d in &stream.diagnostics {
+            eprint!("{d}");
+        }
+        if opts.report.github {
+            for a in &stream.annotations {
+                eprint!("{a}");
+            }
+        }
+    }
+    let manifest_dir = find_manifest_dir(rest);
+    let (_, pcfg) = load_project_config(&manifest_dir);
+    let police_on = match opts.police.panic_override {
+        Some(v) => v,
+        None => !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE") && pcfg.panic_police.unwrap_or(true),
+    };
+    if police_on {
+        let patterns = panic_patterns_resolved(&pcfg);
+        for finding in scan_panic_patterns(&manifest_dir, &patterns) {
+            stream.judge_scan_finding(&finding, opts, baseline);
+        }
+    }
+    // Unsafe ban (on by default): judge unsafe blocks exactly like warnings.
+    let unsafe_on = !env_flag("RUST_INQUISITOR_NO_UNSAFE") && pcfg.no_unsafe.unwrap_or(true);
+    if opts.police.no_unsafe && unsafe_on {
+        for finding in scan_unsafe_blocks(&manifest_dir) {
+            stream.judge_scan_finding(&finding, opts, baseline);
+        }
+    }
+    write_sarif_report(opts, &stream.sarif_entries);
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let slow = deadline_exceeded(elapsed_ms, opts.max_seconds);
     AuditResult {
-        warnings,
-        known_warnings,
-        errors,
+        warnings: stream.warnings,
+        known_warnings: stream.known_warnings,
+        errors: stream.errors,
         exit_code: status.code().unwrap_or(EXIT_FATAL),
-        fingerprints,
-        warning_files,
-        findings,
+        fingerprints: stream.fingerprints,
+        warning_files: stream.warning_files,
+        findings: stream.findings,
         elapsed_ms,
         slow,
     }

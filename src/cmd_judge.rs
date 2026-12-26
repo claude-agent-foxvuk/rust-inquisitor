@@ -11,7 +11,7 @@ use crate::config::{
     baseline_expired, baseline_path_for, find_manifest_dir, load_baseline, load_project_config,
     resolve_allow_warnings, resolve_github, resolve_strict,
 };
-use crate::destroyer::{AuditFinding, AuditOptions, run_audit};
+use crate::destroyer::{AuditFinding, quiet_audit_options, run_audit};
 use crate::lang::{env_flag, pick};
 use crate::{EXIT_BLOCKED_WARNINGS, EXIT_FATAL};
 
@@ -104,16 +104,7 @@ pub(crate) fn autopsy_command(
     } else {
         load_baseline(&baseline_path_for(&manifest_dir))
     };
-    let opts = AuditOptions {
-        allow_warnings,
-        quiet: true,
-        strict: resolve_strict(false, &pcfg),
-        github,
-        sarif: None,
-        no_unsafe: true,
-        panic_override: None,
-        max_seconds: None,
-    };
+    let opts = quiet_audit_options(allow_warnings, github, resolve_strict(false, &pcfg));
     let r = run_audit(
         if clippy { "clippy" } else { "check" },
         &audit_args,
@@ -489,16 +480,7 @@ pub(crate) fn interrogate_command(
     } else {
         load_baseline(&baseline_path_for(&manifest_dir))
     };
-    let opts = AuditOptions {
-        allow_warnings,
-        quiet: true,
-        strict: resolve_strict(false, &pcfg),
-        github,
-        sarif: None,
-        no_unsafe: true,
-        panic_override: None,
-        max_seconds: None,
-    };
+    let opts = quiet_audit_options(allow_warnings, github, resolve_strict(false, &pcfg));
     let sub = if clippy { "clippy" } else { "check" };
     let r = run_audit(sub, &audit_args, &opts, cargo_cmd, baseline.as_ref());
     if r.errors > 0 {

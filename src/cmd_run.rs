@@ -4,14 +4,15 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
-#[allow(unused_imports)]
 use std::process::Command;
 
-use crate::destroyer::{AuditOptions, escalate_line, run_audit};
+use crate::destroyer::{
+    AuditMode, AuditOptions, AuditPolice, AuditReport, AuditResult, escalate_line, run_audit,
+};
 use crate::helper::{
-    baseline_path_for, env_flag, find_manifest_dir, find_workspace_root, is_russian, load_baseline,
-    load_project_config, load_ratchet, pick, ratchet_path_for, resolve_allow_warnings,
-    resolve_github, resolve_strict,
+    baseline_path_for, env_flag, find_manifest_dir, find_workspace_root,
+    forward_manifest_path_args, is_russian, load_baseline, load_project_config, load_ratchet, pick,
+    ratchet_path_for, resolve_allow_warnings, resolve_github, resolve_strict,
 };
 use crate::{EXIT_BLOCKED_WARNINGS, EXIT_FATAL};
 
@@ -150,107 +151,7 @@ pub(crate) fn crab_command(args: &[String]) -> i32 {
     0
 }
 
-/// `rust-inquisitor kraken` — pre-flight full sweep: all-features/
-/// all-targets check, strict clippy and docs, aggregated into one verdict.
-/// Kraken only inspects: it never runs the user's command, never bites
-/// (no crab) and writes no baseline. Findings from every phase are
-/// deduplicated by fingerprint before counting.
-// One cohesive command handler: parse args, do the action, print the verdict.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn kraken_command(
-    rest: &[String],
-    cargo_cmd: &Path,
-    allow_cli: bool,
-    github_cli: bool,
-    sarif: Option<&PathBuf>,
-) -> i32 {
-    let manifest_dir = find_manifest_dir(rest);
-    let (_, pcfg) = load_project_config(&manifest_dir);
-    let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
-    let github = resolve_github(github_cli, &pcfg);
-    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
-        None
-    } else {
-        load_baseline(&baseline_path_for(&manifest_dir))
-    };
-    // Forward `--manifest-path` to every phase (the manifest directory is
-    // re-derived from each phase's own args inside run_audit).
-    let mut forward: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < rest.len() {
-        if rest[i] == "--manifest-path" && i + 1 < rest.len() {
-            forward.push(rest[i].clone());
-            forward.push(rest[i + 1].clone());
-            i += 2;
-            continue;
-        }
-        if rest[i].starts_with("--manifest-path=") {
-            forward.push(rest[i].clone());
-        }
-        i += 1;
-    }
-    let mut phases: Vec<(&str, Vec<String>)> = vec![
-        ("check", vec!["--all-features".to_string()]),
-        ("clippy", Vec::new()),
-        ("doc", vec!["--no-deps".to_string()]),
-    ];
-    for (_, phase_rest) in &mut phases {
-        phase_rest.extend(forward.iter().cloned());
-    }
-    let mut total_errors = 0usize;
-    let mut all_fps: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (idx, (sub, phase_rest)) in phases.iter().enumerate() {
-        let phase_opts = AuditOptions {
-            allow_warnings,
-            quiet: false,
-            strict: true,
-            github,
-            sarif: if idx == 0 { sarif.cloned() } else { None },
-            no_unsafe: true,
-            panic_override: None,
-            max_seconds: None,
-        };
-        let (label_en, label_ru) = match *sub {
-            "check" => (
-                "check (all features, all targets)",
-                "check (все опции, все цели)",
-            ),
-            "clippy" => ("clippy (strict)", "clippy (строгий)"),
-            _ => ("doc (no deps)", "doc (без зависимостей)"),
-        };
-        eprintln!(
-            "{}",
-            pick(
-                &format!("🐙 kraken {}/3: {} — running…", idx + 1, label_en),
-                &format!("🐙 кракен {}/3: {} — запускаю…", idx + 1, label_ru)
-            )
-        );
-        let r = run_audit(sub, phase_rest, &phase_opts, cargo_cmd, baseline.as_ref());
-        total_errors += r.errors;
-        all_fps.extend(r.fingerprints);
-        eprintln!(
-            "{}",
-            pick(
-                &format!(
-                    "   -> errors: {}, warnings: {}, known: {}",
-                    r.errors, r.warnings, r.known_warnings
-                ),
-                &format!(
-                    "   -> ошибок: {}, предупреждений: {}, известных: {}",
-                    r.errors, r.warnings, r.known_warnings
-                )
-            )
-        );
-    }
-    let known = all_fps
-        .iter()
-        .filter(|fp| {
-            baseline
-                .as_ref()
-                .is_some_and(|set| set.contains(fp.as_str()))
-        })
-        .count();
-    let blocking = all_fps.len() - known;
+fn kraken_verdict(total_errors: usize, blocking: usize, known: usize, allow_warnings: bool) -> i32 {
     if total_errors > 0 {
         eprintln!(
             "{}",
@@ -293,12 +194,235 @@ pub(crate) fn kraken_command(
     0
 }
 
+/// `rust-inquisitor kraken` — pre-flight full sweep: all-features/
+/// all-targets check, strict clippy and docs, aggregated into one verdict.
+/// Kraken only inspects: it never runs the user's command, never bites
+/// (no crab) and writes no baseline. Findings from every phase are
+/// deduplicated by fingerprint before counting.
+#[must_use]
+fn kraken_phase_options(
+    idx: usize,
+    allow_warnings: bool,
+    github: bool,
+    sarif: Option<&PathBuf>,
+) -> AuditOptions {
+    AuditOptions {
+        mode: AuditMode {
+            allow_warnings,
+            quiet: false,
+            strict: true,
+        },
+        report: AuditReport {
+            github,
+            sarif: if idx == 0 { sarif.cloned() } else { None },
+        },
+        police: AuditPolice {
+            no_unsafe: true,
+            panic_override: None,
+        },
+        max_seconds: None,
+    }
+}
+
+pub(crate) fn kraken_command(
+    rest: &[String],
+    cargo_cmd: &Path,
+    allow_cli: bool,
+    github_cli: bool,
+    sarif: Option<&PathBuf>,
+) -> i32 {
+    let manifest_dir = find_manifest_dir(rest);
+    let (_, pcfg) = load_project_config(&manifest_dir);
+    let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
+    let github = resolve_github(github_cli, &pcfg);
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    // Forward `--manifest-path` to every phase (the manifest directory is
+    // re-derived from each phase's own args inside run_audit).
+    let forward = forward_manifest_path_args(rest);
+    let mut phases: Vec<(&str, Vec<String>)> = vec![
+        ("check", vec!["--all-features".to_string()]),
+        ("clippy", Vec::new()),
+        ("doc", vec!["--no-deps".to_string()]),
+    ];
+    for (_, phase_rest) in &mut phases {
+        phase_rest.extend(forward.iter().cloned());
+    }
+    let mut total_errors = 0usize;
+    let mut all_fps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (idx, (sub, phase_rest)) in phases.iter().enumerate() {
+        let phase_opts = kraken_phase_options(idx, allow_warnings, github, sarif);
+        let (label_en, label_ru) = match *sub {
+            "check" => (
+                "check (all features, all targets)",
+                "check (все опции, все цели)",
+            ),
+            "clippy" => ("clippy (strict)", "clippy (строгий)"),
+            _ => ("doc (no deps)", "doc (без зависимостей)"),
+        };
+        eprintln!(
+            "{}",
+            pick(
+                &format!("🐙 kraken {}/3: {} — running…", idx + 1, label_en),
+                &format!("🐙 кракен {}/3: {} — запускаю…", idx + 1, label_ru)
+            )
+        );
+        let r = run_audit(sub, phase_rest, &phase_opts, cargo_cmd, baseline.as_ref());
+        total_errors += r.errors;
+        all_fps.extend(r.fingerprints);
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "   -> errors: {}, warnings: {}, known: {}",
+                    r.errors, r.warnings, r.known_warnings
+                ),
+                &format!(
+                    "   -> ошибок: {}, предупреждений: {}, известных: {}",
+                    r.errors, r.warnings, r.known_warnings
+                )
+            )
+        );
+    }
+    let known = all_fps
+        .iter()
+        .filter(|fp| {
+            baseline
+                .as_ref()
+                .is_some_and(|set| set.contains(fp.as_str()))
+        })
+        .count();
+    let blocking = all_fps.len() - known;
+    kraken_verdict(total_errors, blocking, known, allow_warnings)
+}
+
+fn ratchet_report(ceiling: Option<usize>, warnings: usize) -> i32 {
+    match ceiling {
+        Some(c) if warnings > c => {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet: ceiling {c}, current {warnings} — OVER. Blocked."
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик: потолок {c}, сейчас {warnings} — ПРЕВЫШЕН. Заблокировано."
+                    )
+                )
+            );
+            EXIT_BLOCKED_WARNINGS
+        }
+        Some(c) => {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet: ceiling {c}, current {warnings} — within limits. (ratchet --set to tighten, --clear to remove)"
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик: потолок {c}, сейчас {warnings} — в пределах. (ratchet --set — ужесточить, --clear — снять)"
+                    )
+                )
+            );
+            0
+        }
+        None => {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet: not set (current blocking warnings: {warnings}). Run `ratchet --set` to lock this ceiling."
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик: не установлен (сейчас блокирующих предупреждений: {warnings}). Запусти `ratchet --set`, чтобы зафиксировать потолок."
+                    )
+                )
+            );
+            0
+        }
+    }
+}
+
+fn ratchet_clear(path: &Path) -> i32 {
+    let existed = path.exists();
+    let _removed = existed && std::fs::remove_file(path).is_ok();
+    eprintln!(
+        "{}",
+        pick(
+            if existed {
+                "🧊 ratchet removed — the ceiling is gone (by hand)."
+            } else {
+                "🧊 no ratchet to remove."
+            },
+            if existed {
+                "🧊 храповик снят — потолка больше нет (вручную)."
+            } else {
+                "🧊 храповика нет — снимать нечего."
+            }
+        )
+    );
+    0
+}
+
+fn ratchet_set(path: &Path, ceiling: Option<usize>, warnings: usize, force: bool) -> i32 {
+    if let Some(c) = ceiling
+        && warnings > c
+        && !force
+    {
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "[rust-inquisitor] 🧊 ratchet: {warnings} warning(s) is above the ceiling {c} — refusing to raise it (use --force if you really mean it)."
+                ),
+                &format!(
+                    "[rust-inquisitor] 🧊 храповик: {warnings} предупреждений выше потолка {c} — поднимать отказываюсь (нужен --force, если правда надо)."
+                )
+            )
+        );
+        return EXIT_BLOCKED_WARNINGS;
+    }
+    match std::fs::write(path, format!("{warnings}\n")) {
+        Ok(()) => {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet set: ceiling = {warnings} blocking warning(s). It only tightens from here."
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик установлен: потолок = {warnings} блокирующих предупреждений. Дальше — только вниз."
+                    )
+                )
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                pick(
+                    &format!(
+                        "[rust-inquisitor] 🧊 ratchet: cannot write {}: {e}",
+                        path.display()
+                    ),
+                    &format!(
+                        "[rust-inquisitor] 🧊 храповик: не могу записать {}: {e}",
+                        path.display()
+                    )
+                )
+            );
+            EXIT_BLOCKED_WARNINGS
+        }
+    }
+}
+
 /// `rust-inquisitor ratchet` — 🧊 a ceiling on blocking warnings that only
 /// tightens. `--set` records the current count (refusing to raise it without
 /// `--force`); normal audits then pass at/under the ceiling and block above
 /// it. Bare `ratchet` shows ceiling vs current; `--clear` removes the file.
-// One cohesive command handler: parse args, do the action, print the verdict.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn ratchet_command(rest: &[String], cargo_cmd: &Path) -> i32 {
     let set = rest.iter().any(|a| a == "--set");
     let force = rest.iter().any(|a| a == "--force");
@@ -312,24 +436,7 @@ pub(crate) fn ratchet_command(rest: &[String], cargo_cmd: &Path) -> i32 {
     let manifest_dir = find_manifest_dir(&audit_args);
     let path = ratchet_path_for(&manifest_dir);
     if clear {
-        let existed = path.exists();
-        let _removed = existed && std::fs::remove_file(&path).is_ok();
-        eprintln!(
-            "{}",
-            pick(
-                if existed {
-                    "🧊 ratchet removed — the ceiling is gone (by hand)."
-                } else {
-                    "🧊 no ratchet to remove."
-                },
-                if existed {
-                    "🧊 храповик снят — потолка больше нет (вручную)."
-                } else {
-                    "🧊 храповика нет — снимать нечего."
-                }
-            )
-        );
-        return 0;
+        return ratchet_clear(&path);
     }
     let (_, pcfg) = load_project_config(&manifest_dir);
     let strict = resolve_strict(false, &pcfg);
@@ -340,13 +447,19 @@ pub(crate) fn ratchet_command(rest: &[String], cargo_cmd: &Path) -> i32 {
         load_baseline(&baseline_path_for(&manifest_dir))
     };
     let opts = AuditOptions {
-        allow_warnings,
-        quiet: false,
-        strict,
-        github: false,
-        sarif: None,
-        no_unsafe: true,
-        panic_override: None,
+        mode: AuditMode {
+            allow_warnings,
+            quiet: false,
+            strict,
+        },
+        report: AuditReport {
+            github: false,
+            sarif: None,
+        },
+        police: AuditPolice {
+            no_unsafe: true,
+            panic_override: None,
+        },
         max_seconds: None,
     };
     let r = run_audit("check", &audit_args, &opts, cargo_cmd, baseline.as_ref());
@@ -368,110 +481,9 @@ pub(crate) fn ratchet_command(rest: &[String], cargo_cmd: &Path) -> i32 {
         return EXIT_FATAL;
     }
     if set {
-        if let Some(c) = ceiling
-            && r.warnings > c
-            && !force
-        {
-            eprintln!(
-                "{}",
-                pick(
-                    &format!(
-                        "[rust-inquisitor] 🧊 ratchet: {} warning(s) is above the ceiling {} — refusing to raise it (use --force if you really mean it).",
-                        r.warnings, c
-                    ),
-                    &format!(
-                        "[rust-inquisitor] 🧊 храповик: {} предупреждений выше потолка {} — поднимать отказываюсь (нужен --force, если правда надо).",
-                        r.warnings, c
-                    )
-                )
-            );
-            return EXIT_BLOCKED_WARNINGS;
-        }
-        return match std::fs::write(&path, format!("{}\n", r.warnings)) {
-            Ok(()) => {
-                eprintln!(
-                    "{}",
-                    pick(
-                        &format!(
-                            "[rust-inquisitor] 🧊 ratchet set: ceiling = {} blocking warning(s). It only tightens from here.",
-                            r.warnings
-                        ),
-                        &format!(
-                            "[rust-inquisitor] 🧊 храповик установлен: потолок = {} блокирующих предупреждений. Дальше — только вниз.",
-                            r.warnings
-                        )
-                    )
-                );
-                0
-            }
-            Err(e) => {
-                eprintln!(
-                    "{}",
-                    pick(
-                        &format!(
-                            "[rust-inquisitor] 🧊 ratchet: cannot write {}: {e}",
-                            path.display()
-                        ),
-                        &format!(
-                            "[rust-inquisitor] 🧊 храповик: не могу записать {}: {e}",
-                            path.display()
-                        )
-                    )
-                );
-                EXIT_BLOCKED_WARNINGS
-            }
-        };
+        return ratchet_set(&path, ceiling, r.warnings, force);
     }
-    match ceiling {
-        Some(c) if r.warnings > c => {
-            eprintln!(
-                "{}",
-                pick(
-                    &format!(
-                        "[rust-inquisitor] 🧊 ratchet: ceiling {c}, current {} — OVER. Blocked.",
-                        r.warnings
-                    ),
-                    &format!(
-                        "[rust-inquisitor] 🧊 храповик: потолок {c}, сейчас {} — ПРЕВЫШЕН. Заблокировано.",
-                        r.warnings
-                    )
-                )
-            );
-            EXIT_BLOCKED_WARNINGS
-        }
-        Some(c) => {
-            eprintln!(
-                "{}",
-                pick(
-                    &format!(
-                        "[rust-inquisitor] 🧊 ratchet: ceiling {c}, current {} — within limits. (ratchet --set to tighten, --clear to remove)",
-                        r.warnings
-                    ),
-                    &format!(
-                        "[rust-inquisitor] 🧊 храповик: потолок {c}, сейчас {} — в пределах. (ratchet --set — ужесточить, --clear — снять)",
-                        r.warnings
-                    )
-                )
-            );
-            0
-        }
-        None => {
-            eprintln!(
-                "{}",
-                pick(
-                    &format!(
-                        "[rust-inquisitor] 🧊 ratchet: not set (current blocking warnings: {}). Run `ratchet --set` to lock this ceiling.",
-                        r.warnings
-                    ),
-                    &format!(
-                        "[rust-inquisitor] 🧊 храповик: не установлен (сейчас блокирующих предупреждений: {}). Запусти `ratchet --set`, чтобы зафиксировать потолок.",
-                        r.warnings
-                    )
-                )
-            );
-            0
-        }
-    }
+    ratchet_report(ceiling, r.warnings)
 }
 
 /// Classify one line of foreign cargo output: 0 = other, 1 = warning, 2 = error.
@@ -594,9 +606,9 @@ pub(crate) fn fire_on_fail_hook() {
     }
 }
 
-// One cohesive command handler: parse args, do the action, print the verdict.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
+fn parse_baseline_args(
+    args: &[String],
+) -> (bool, bool, Option<PathBuf>, &'static str, Vec<String>) {
     let strict_token = args.iter().any(|a| a == "--strict");
     let prune = args.iter().any(|a| a == "--prune");
     let mut sarif: Option<PathBuf> = None;
@@ -614,31 +626,34 @@ pub(crate) fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
         })
         .cloned()
         .collect();
-    let (sub, rest): (&str, Vec<String>) = match own_args.first().map(String::as_str) {
+    let (sub, rest): (&'static str, Vec<String>) = match own_args.first().map(String::as_str) {
         Some("clippy") => ("clippy", own_args[1..].to_vec()),
         Some("doc") => ("doc", own_args[1..].to_vec()),
         _ => ("build", own_args),
     };
-    let dir = find_manifest_dir(&rest);
-    let (_, project_cfg) = load_project_config(&dir);
-    let strict = resolve_strict(strict_token, &project_cfg);
-    let audit = run_audit(
-        sub,
-        &rest,
-        &AuditOptions {
+    (strict_token, prune, sarif, sub, rest)
+}
+
+fn baseline_audit_options(strict: bool, sarif: Option<PathBuf>) -> AuditOptions {
+    AuditOptions {
+        mode: AuditMode {
             allow_warnings: true,
             quiet: true,
             strict,
+        },
+        report: AuditReport {
             github: false,
             sarif,
+        },
+        police: AuditPolice {
             no_unsafe: true,
             panic_override: None,
-            max_seconds: None,
         },
-        cargo_cmd,
-        None,
-    );
+        max_seconds: None,
+    }
+}
 
+fn baseline_audit_failure(audit: &AuditResult) -> Option<i32> {
     if audit.errors > 0 {
         if is_russian() {
             eprintln!(
@@ -651,7 +666,7 @@ pub(crate) fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
                 audit.errors
             );
         }
-        return EXIT_FATAL;
+        return Some(EXIT_FATAL);
     }
     if audit.exit_code != 0 {
         if is_russian() {
@@ -665,7 +680,26 @@ pub(crate) fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
                 audit.exit_code
             );
         }
-        return audit.exit_code;
+        return Some(audit.exit_code);
+    }
+    None
+}
+
+pub(crate) fn baseline_command(args: &[String], cargo_cmd: &Path) -> i32 {
+    let (strict_token, prune, sarif, sub, rest) = parse_baseline_args(args);
+    let dir = find_manifest_dir(&rest);
+    let (_, project_cfg) = load_project_config(&dir);
+    let strict = resolve_strict(strict_token, &project_cfg);
+    let audit = run_audit(
+        sub,
+        &rest,
+        &baseline_audit_options(strict, sarif),
+        cargo_cmd,
+        None,
+    );
+
+    if let Some(code) = baseline_audit_failure(&audit) {
+        return code;
     }
 
     let mut fps = audit.fingerprints.clone();

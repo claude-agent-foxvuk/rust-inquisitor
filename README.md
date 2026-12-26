@@ -45,10 +45,23 @@ and the binary does not start (for `run`/`test` — literally does not start).
 
 ## What's new
 
+- **0.4.3 — no hiding places left.** 🧼 The eleven pedantic findings that
+  0.4.2 covered with targeted `#[allow]` attributes are fixed for real:
+  the long handlers were split into focused helpers, the allowances are
+  deleted, and `AuditOptions` is now three small option structs. The
+  inquisitor's own `--strict clippy` and `kraken` pass this repository
+  with zero findings — the CI gate and the inquisitor finally agree.
+  🦀 Library crab: `Crabbed::edit` mutates a guarded value statement-style,
+  without the `must be used` warning that blocked host code.
+  🎲 The library crab learns a second appetite: `guard_replace` zones are
+  not emptied but secretly swapped for a wrong value on each bite (the
+  host's replacer closure plus the crab's random roll), while plain
+  `guard` zones still vanish — readings keep succeeding with corrupted
+  data inside, until the host notices and `restore`s.
 - **0.4.2 — the inquisitor judges itself.** 🧼 Own pedantic debt paid to
   zero: `cargo clippy --all-targets -- -D warnings -D clippy::pedantic` is
   clean and gated in CI (explicit imports, safe casts, `let...else`);
-  behaviour unchanged.
+  behaviour unchanged (the remaining allowances were removed for real in 0.4.3).
 - **0.4.1 — the crab moves into the library.** 🦀 The crate now also builds
   as a library (`rust_inquisitor`); for now only the crab is public API —
   spawn a `Crab`, guard a runtime value, and it periodically eats one.

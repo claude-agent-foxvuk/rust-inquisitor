@@ -2,13 +2,12 @@
 //! and the `Fixed ...` report parser.
 
 use std::path::{Path, PathBuf};
-#[allow(unused_imports)]
 use std::process::Command;
 
-use crate::destroyer::{AuditOptions, run_audit};
+use crate::destroyer::{AuditMode, AuditOptions, AuditPolice, AuditReport, AuditResult, run_audit};
 use crate::helper::{
-    baseline_path_for, env_flag, find_manifest_dir, load_baseline, load_project_config, pick,
-    resolve_allow_warnings, resolve_github,
+    baseline_path_for, env_flag, find_manifest_dir, forward_manifest_path_args, load_baseline,
+    load_project_config, pick, resolve_allow_warnings, resolve_github,
 };
 use crate::{EXIT_BLOCKED_WARNINGS, EXIT_FATAL};
 
@@ -100,106 +99,20 @@ fn restore_rs_snapshot(snapshot: &[(PathBuf, Vec<u8>)]) {
     }
 }
 
-/// `rust-inquisitor fix` — 🪓 the axe: apply machine-applicable fixes
-/// (`cargo fix` + `cargo clippy --fix`), then re-audit (strict clippy) and
-/// report what was cut. Anything without a machine fix stays for hands.
-// One cohesive command handler: parse args, do the action, print the verdict.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn fix_command(
-    rest: &[String],
-    cargo_cmd: &Path,
-    allow_cli: bool,
-    github_cli: bool,
-    sarif: Option<PathBuf>,
-) -> i32 {
-    let manifest_dir = find_manifest_dir(rest);
-    let (_, pcfg) = load_project_config(&manifest_dir);
-    let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
-    let github = resolve_github(github_cli, &pcfg);
-    let dry_run = rest.iter().any(|a| a == "--dry-run");
-    // Forward `--manifest-path` to the axe passes and the final audit.
-    let mut forward: Vec<String> = Vec::new();
-    let mut i = 0usize;
-    while i < rest.len() {
-        if rest[i] == "--manifest-path" && i + 1 < rest.len() {
-            forward.push(rest[i].clone());
-            forward.push(rest[i + 1].clone());
-            i += 2;
-            continue;
-        }
-        if rest[i].starts_with("--manifest-path=") {
-            forward.push(rest[i].clone());
-        }
-        i += 1;
-    }
-    eprintln!(
-        "{}",
-        pick(
-            "🪓 axe: swinging (cargo fix + clippy --fix)…",
-            "🪓 секира: замахиваюсь (cargo fix + clippy --fix)…"
-        )
-    );
-    // 🪚 Dry-run: snapshot first — the swing below is real, and the restore
-    // right after it puts every byte back. The count is the true one.
-    let snapshot = if dry_run {
-        snapshot_rs_tree(&manifest_dir)
-    } else {
-        Vec::new()
-    };
-    let (mut all_files, mut fixes) = axe_pass(cargo_cmd, "fix", &forward);
-    let (clippy_files, extra_fixes) = axe_pass(cargo_cmd, "clippy", &forward);
+/// Both axe passes (`cargo fix`, then `cargo clippy --fix`), merged into
+/// one touched-file list and one fix count.
+fn axe_swing(cargo_cmd: &Path, forward: &[String]) -> (Vec<String>, usize) {
+    let (mut all_files, mut fixes) = axe_pass(cargo_cmd, "fix", forward);
+    let (clippy_files, extra_fixes) = axe_pass(cargo_cmd, "clippy", forward);
     fixes += extra_fixes;
     for f in clippy_files {
         if !all_files.contains(&f) {
             all_files.push(f);
         }
     }
-    if dry_run {
-        restore_rs_snapshot(&snapshot);
-        eprintln!(
-            "{}",
-            pick(
-                &format!(
-                    "🪚 axe --dry-run: would apply {fixes} fix(es) in {} file(s) — nothing was changed. Run `rust-inquisitor fix` to swing for real.",
-                    all_files.len()
-                ),
-                &format!(
-                    "🪚 секира вслепую: применилось бы исправлений: {fixes} в файлах: {} — ничего не изменено. Запусти `rust-inquisitor fix` для настоящего удара.",
-                    all_files.len()
-                )
-            )
-        );
-        return 0;
-    }
-    eprintln!(
-        "{}",
-        pick(
-            &format!(
-                "🪓 axe: applied {fixes} fix(es) in {} file(s).",
-                all_files.len()
-            ),
-            &format!(
-                "🪓 секира: применено исправлений: {fixes} в файлах: {}.",
-                all_files.len()
-            )
-        )
-    );
-    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
-        None
-    } else {
-        load_baseline(&baseline_path_for(&manifest_dir))
-    };
-    let opts = AuditOptions {
-        allow_warnings,
-        quiet: false,
-        strict: true,
-        github,
-        sarif,
-        no_unsafe: true,
-        panic_override: None,
-        max_seconds: None,
-    };
-    let r = run_audit("clippy", &forward, &opts, cargo_cmd, baseline.as_ref());
+    (all_files, fixes)
+}
+fn axe_verdict(r: &AuditResult, allow_warnings: bool) -> i32 {
     if r.errors > 0 {
         eprintln!(
             "{}",
@@ -240,4 +153,88 @@ pub(crate) fn fix_command(
         )
     );
     0
+}
+
+/// `rust-inquisitor fix` — 🪓 the axe: apply machine-applicable fixes
+/// (`cargo fix` + `cargo clippy --fix`), then re-audit (strict clippy) and
+/// report what was cut. Anything without a machine fix stays for hands.
+pub(crate) fn fix_command(
+    rest: &[String],
+    cargo_cmd: &Path,
+    allow_cli: bool,
+    github_cli: bool,
+    sarif: Option<PathBuf>,
+) -> i32 {
+    let manifest_dir = find_manifest_dir(rest);
+    let (_, pcfg) = load_project_config(&manifest_dir);
+    let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
+    let github = resolve_github(github_cli, &pcfg);
+    let dry_run = rest.iter().any(|a| a == "--dry-run");
+    // Forward `--manifest-path` to the axe passes and the final audit.
+    let forward = forward_manifest_path_args(rest);
+    eprintln!(
+        "{}",
+        pick(
+            "🪓 axe: swinging (cargo fix + clippy --fix)…",
+            "🪓 секира: замахиваюсь (cargo fix + clippy --fix)…"
+        )
+    );
+    // 🪚 Dry-run: snapshot first — the swing below is real, and the restore
+    // right after it puts every byte back. The count is the true one.
+    let snapshot = if dry_run {
+        snapshot_rs_tree(&manifest_dir)
+    } else {
+        Vec::new()
+    };
+    let (all_files, fixes) = axe_swing(cargo_cmd, &forward);
+    if dry_run {
+        restore_rs_snapshot(&snapshot);
+        eprintln!(
+            "{}",
+            pick(
+                &format!(
+                    "🪚 axe --dry-run: would apply {fixes} fix(es) in {} file(s) — nothing was changed. Run `rust-inquisitor fix` to swing for real.",
+                    all_files.len()
+                ),
+                &format!(
+                    "🪚 секира вслепую: применилось бы исправлений: {fixes} в файлах: {} — ничего не изменено. Запусти `rust-inquisitor fix` для настоящего удара.",
+                    all_files.len()
+                )
+            )
+        );
+        return 0;
+    }
+    eprintln!(
+        "{}",
+        pick(
+            &format!(
+                "🪓 axe: applied {fixes} fix(es) in {} file(s).",
+                all_files.len()
+            ),
+            &format!(
+                "🪓 секира: применено исправлений: {fixes} в файлах: {}.",
+                all_files.len()
+            )
+        )
+    );
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    let opts = AuditOptions {
+        mode: AuditMode {
+            allow_warnings,
+            quiet: false,
+            strict: true,
+        },
+        report: AuditReport { github, sarif },
+        police: AuditPolice {
+            no_unsafe: true,
+            panic_override: None,
+        },
+        max_seconds: None,
+    };
+    let r = run_audit("clippy", &forward, &opts, cargo_cmd, baseline.as_ref());
+    axe_verdict(&r, allow_warnings)
 }

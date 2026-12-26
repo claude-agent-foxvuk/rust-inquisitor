@@ -5,13 +5,12 @@ use std::env;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
-#[allow(unused_imports)]
 use std::process::Command;
 
 use crate::destroyer::{CrabMode, crab_mode};
 use crate::helper::{
-    assignment_value, baseline_path_for, env_flag, find_manifest_dir, is_russian, json_escape,
-    load_baseline, load_project_config, pick, resolve_github, resolve_strict,
+    ProjectConfig, assignment_value, baseline_path_for, env_flag, find_manifest_dir, is_russian,
+    json_escape, load_baseline, load_project_config, pick, resolve_github, resolve_strict,
 };
 
 pub(crate) fn base_name(raw: &str) -> Option<String> {
@@ -366,39 +365,289 @@ pub(crate) fn backup_file(path: &Path) -> Option<PathBuf> {
     Some(backup)
 }
 
-// One cohesive command handler: parse args, do the action, print the verdict.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn do_install_wrapper(exe: &str) -> bool {
-    let Some(cargo_home) = cargo_home_dir() else {
-        eprintln!(
-            "{}",
-            pick(
-                "[rust-inquisitor] 💀 FATAL: cannot determine CARGO_HOME (set HOME or CARGO_HOME)",
-                "[rust-inquisitor] 💀 FATAL: не могу определить CARGO_HOME (задай HOME или CARGO_HOME)"
-            )
-        );
-        return false;
-    };
-    let cfg = cargo_home.join("config.toml");
-    if let Some(parent) = cfg.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
+fn ensure_dir(path: &Path) -> bool {
+    if let Err(e) = std::fs::create_dir_all(path) {
         if is_russian() {
             eprintln!(
                 "[rust-inquisitor] 💀 FATAL: не смог создать {}: {e}",
-                parent.display()
+                path.display()
             );
         } else {
             eprintln!(
                 "[rust-inquisitor] 💀 FATAL: failed to create {}: {e}",
-                parent.display()
+                path.display()
             );
         }
         return false;
     }
-    let config = std::fs::read_to_string(&cfg).unwrap_or_default();
-    let plan = plan_wrapper_install(&config, exe);
+    true
+}
 
+fn doctor_report_cargo_config(exe: &str) -> (usize, bool) {
+    let mut ours_count = 0usize;
+    let mut rustdoc_ours = false;
+    match cargo_home_dir() {
+        Some(home) => {
+            let cfg = home.join("config.toml");
+            if is_russian() {
+                println!("конфиг cargo: {}", cfg.display());
+            } else {
+                println!("cargo config: {}", cfg.display());
+            }
+            let config = std::fs::read_to_string(&cfg).unwrap_or_default();
+            for key in WRAPPER_KEYS {
+                let (label, is_ours) = match key_state(&config, key, exe) {
+                    KeyState::Free => (
+                        if is_russian() {
+                            "не задан".to_string()
+                        } else {
+                            "not set".to_string()
+                        },
+                        false,
+                    ),
+                    KeyState::Ours => (
+                        if is_russian() {
+                            "наш (этот бинарь)".to_string()
+                        } else {
+                            "ours (this binary)".to_string()
+                        },
+                        true,
+                    ),
+                    KeyState::Other(v) => (
+                        if is_russian() {
+                            format!("чужой: {v}")
+                        } else {
+                            format!("foreign: {v}")
+                        },
+                        false,
+                    ),
+                };
+                if is_ours {
+                    ours_count += 1;
+                }
+                println!("  {key}: {label}");
+            }
+            rustdoc_ours = matches!(key_state(&config, "rustdoc", exe), KeyState::Ours);
+            let rustdoc_label = match key_state(&config, "rustdoc", exe) {
+                KeyState::Free => {
+                    if is_russian() {
+                        "не задан".to_string()
+                    } else {
+                        "not set".to_string()
+                    }
+                }
+                KeyState::Ours => {
+                    if is_russian() {
+                        "наш (этот бинарь)".to_string()
+                    } else {
+                        "ours (this binary)".to_string()
+                    }
+                }
+                KeyState::Other(v) => {
+                    if is_russian() {
+                        format!("чужой: {v}")
+                    } else {
+                        format!("foreign: {v}")
+                    }
+                }
+            };
+            println!("  rustdoc: {rustdoc_label}");
+        }
+        None => {
+            if is_russian() {
+                println!("конфиг cargo: неизвестен (задай HOME или CARGO_HOME)");
+            } else {
+                println!("cargo config: unknown (set HOME or CARGO_HOME)");
+            }
+        }
+    }
+    (ours_count, rustdoc_ours)
+}
+
+fn doctor_report_shim() {
+    match shim_dir() {
+        Some(dir) => {
+            let link = dir.join("cargo");
+            let first_in_path = env::var_os("PATH")
+                .and_then(|pv| env::split_paths(&pv).next())
+                .is_some_and(|first| first == dir);
+            if is_russian() {
+                println!(
+                    "шим: {} ({})",
+                    dir.display(),
+                    if first_in_path {
+                        "первый в PATH"
+                    } else {
+                        "не первый в PATH"
+                    }
+                );
+            } else {
+                println!(
+                    "shim: {} ({})",
+                    dir.display(),
+                    if first_in_path {
+                        "first in PATH"
+                    } else {
+                        "not first in PATH"
+                    }
+                );
+            }
+            match std::fs::read_link(&link) {
+                Ok(target) => println!("  {} -> {}", link.display(), target.display()),
+                Err(_) => {
+                    if link.exists() {
+                        if is_russian() {
+                            println!("  {} (скопированный бинарь)", link.display());
+                        } else {
+                            println!("  {} (copied binary)", link.display());
+                        }
+                    } else if is_russian() {
+                        println!("  {} (шима нет)", link.display());
+                    } else {
+                        println!("  {} (no shim link)", link.display());
+                    }
+                }
+            }
+        }
+        None => {
+            if is_russian() {
+                println!("шим: неизвестен (задай HOME)");
+            } else {
+                println!("shim: unknown (set HOME)");
+            }
+        }
+    }
+}
+
+fn doctor_report_baseline() {
+    let bp = baseline_path_for(&find_manifest_dir(&[]));
+    match load_baseline(&bp) {
+        Some(set) => {
+            if is_russian() {
+                println!("baseline: {} ({} отпечатков)", bp.display(), set.len());
+            } else {
+                println!("baseline: {} ({} fingerprints)", bp.display(), set.len());
+            }
+        }
+        None => {
+            if is_russian() {
+                println!("baseline: нет ({})", bp.display());
+            } else {
+                println!("baseline: none ({})", bp.display());
+            }
+        }
+    }
+}
+
+fn doctor_report_environment() -> ProjectConfig {
+    let (config_path, project_cfg) = load_project_config(&find_manifest_dir(&[]));
+    let yes_no = |on: bool| -> &'static str {
+        match (is_russian(), on) {
+            (true, true) => "да",
+            (true, false) => "нет",
+            (false, true) => "yes",
+            (false, false) => "no",
+        }
+    };
+    if is_russian() {
+        println!(
+            "окружение: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}, panic-police={}",
+            yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
+            yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
+            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
+            yes_no(resolve_strict(false, &project_cfg)),
+            yes_no(resolve_github(false, &project_cfg)),
+            yes_no(
+                !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE")
+                    && project_cfg.panic_police.unwrap_or(true)
+            )
+        );
+    } else {
+        println!(
+            "environment: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}, panic-police={}",
+            yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
+            yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
+            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
+            yes_no(resolve_strict(false, &project_cfg)),
+            yes_no(resolve_github(false, &project_cfg)),
+            yes_no(
+                !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE")
+                    && project_cfg.panic_police.unwrap_or(true)
+            )
+        );
+    }
+
+    match &config_path {
+        Some(p) => {
+            if is_russian() {
+                println!("конфиг проекта: {}", p.display());
+            } else {
+                println!("project config: {}", p.display());
+            }
+        }
+        None => {
+            if is_russian() {
+                println!("конфиг проекта: нет (дефолт: максимальная строгость)");
+            } else {
+                println!("project config: none (default: maximum strictness)");
+            }
+        }
+    }
+    project_cfg
+}
+
+fn doctor_report_wrapper_verdict(ours_count: usize, rustdoc_ours: bool) {
+    match ours_count {
+        2 if rustdoc_ours => {
+            if is_russian() {
+                println!(
+                    "passive wrapper: АКТИВЕН — оба враппер-ключа и rustdoc указывают на этот бинарь"
+                );
+            } else {
+                println!(
+                    "passive wrapper: ACTIVE — both wrapper keys and rustdoc point at this binary"
+                );
+            }
+        }
+        2 => {
+            if is_russian() {
+                println!(
+                    "passive wrapper: АКТИВЕН — оба враппер-ключа указывают на этот бинарь (ключ rustdoc не прописан — перезапусти install-passive)"
+                );
+            } else {
+                println!(
+                    "passive wrapper: ACTIVE — both wrapper keys point at this binary (rustdoc key not set — rerun install-passive)"
+                );
+            }
+        }
+        1 => {
+            if is_russian() {
+                println!(
+                    "passive wrapper: настроен частично (1 из 2 ключей) — добей: rust-inquisitor install-passive"
+                );
+            } else {
+                println!(
+                    "passive wrapper: partially configured (1 of 2 keys) — complete it: rust-inquisitor install-passive"
+                );
+            }
+        }
+        _ => {
+            if is_russian() {
+                println!(
+                    "passive wrapper: не настроен — включить: rust-inquisitor install-passive"
+                );
+            } else {
+                println!(
+                    "passive wrapper: not configured — enable: rust-inquisitor install-passive"
+                );
+            }
+        }
+    }
+}
+
+/// Report a wrapper-install plan: both-slots-taken is fatal (false),
+/// a taken slot and already-configured keys are warnings/notes.
+fn report_wrapper_plan(plan: &WrapperInstallPlan) -> bool {
     if plan.foreign.len() == WRAPPER_KEYS.len() {
         if is_russian() {
             eprintln!(
@@ -469,6 +718,31 @@ pub(crate) fn do_install_wrapper(exe: &str) -> bool {
             );
         }
     }
+    true
+}
+
+pub(crate) fn do_install_wrapper(exe: &str) -> bool {
+    let Some(cargo_home) = cargo_home_dir() else {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 💀 FATAL: cannot determine CARGO_HOME (set HOME or CARGO_HOME)",
+                "[rust-inquisitor] 💀 FATAL: не могу определить CARGO_HOME (задай HOME или CARGO_HOME)"
+            )
+        );
+        return false;
+    };
+    let cfg = cargo_home.join("config.toml");
+    if let Some(parent) = cfg.parent()
+        && !ensure_dir(parent)
+    {
+        return false;
+    }
+    let config = std::fs::read_to_string(&cfg).unwrap_or_default();
+    let plan = plan_wrapper_install(&config, exe);
+    if !report_wrapper_plan(&plan) {
+        return false;
+    }
     if plan.todo.is_empty() {
         eprintln!(
             "{}",
@@ -533,35 +807,8 @@ pub(crate) fn shim_dir() -> Option<PathBuf> {
     }
 }
 
-// One cohesive command handler: parse args, do the action, print the verdict.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn do_install_shim(exe: &str) -> bool {
-    let Some(dir) = shim_dir() else {
-        eprintln!(
-            "{}",
-            pick(
-                "[rust-inquisitor] 💀 FATAL: cannot determine the home directory (set HOME)",
-                "[rust-inquisitor] 💀 FATAL: не могу определить домашнюю папку (задай HOME)"
-            )
-        );
-        return false;
-    };
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        if is_russian() {
-            eprintln!(
-                "[rust-inquisitor] 💀 FATAL: не смог создать {}: {e}",
-                dir.display()
-            );
-        } else {
-            eprintln!(
-                "[rust-inquisitor] 💀 FATAL: failed to create {}: {e}",
-                dir.display()
-            );
-        }
-        return false;
-    }
-    let link = dir.join("cargo");
-    if let Ok(md) = std::fs::symlink_metadata(&link) {
+fn clear_old_shim_link(link: &Path) -> bool {
+    if let Ok(md) = std::fs::symlink_metadata(link) {
         if md.is_dir() {
             if is_russian() {
                 eprintln!(
@@ -576,7 +823,7 @@ pub(crate) fn do_install_shim(exe: &str) -> bool {
             }
             return false;
         }
-        if let Err(e) = std::fs::remove_file(&link) {
+        if let Err(e) = std::fs::remove_file(link) {
             if is_russian() {
                 eprintln!(
                     "[rust-inquisitor] 💀 FATAL: не смог убрать старый {}: {e}",
@@ -591,7 +838,11 @@ pub(crate) fn do_install_shim(exe: &str) -> bool {
             return false;
         }
     }
-    match make_shim_link(Path::new(exe), &link) {
+    true
+}
+
+fn create_shim_link(exe: &str, link: &Path) -> bool {
+    match make_shim_link(Path::new(exe), link) {
         Ok(()) => {
             if is_russian() {
                 eprintln!("[rust-inquisitor] шим: {} -> {}", link.display(), exe);
@@ -601,7 +852,7 @@ pub(crate) fn do_install_shim(exe: &str) -> bool {
         }
         Err(e) => {
             // Symlinks need privileges on some platforms (Windows) — copy instead.
-            match std::fs::copy(exe, &link) {
+            match std::fs::copy(exe, link) {
                 Ok(_) => {
                     if is_russian() {
                         eprintln!(
@@ -632,6 +883,95 @@ pub(crate) fn do_install_shim(exe: &str) -> bool {
             }
         }
     }
+    true
+}
+
+#[cfg(not(windows))]
+fn add_shim_to_shell_rcs(dir: &Path) -> bool {
+    let Some(home) = home_dir() else {
+        return false;
+    };
+    let dir_str = dir.to_string_lossy();
+    let mut touched = false;
+    for name in [".bashrc", ".zshrc"] {
+        let rc = home.join(name);
+        if !rc.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&rc).unwrap_or_default();
+        if text
+            .lines()
+            .any(|l| l == SHIM_MARKER || l == LEGACY_SHIM_MARKER)
+        {
+            if is_russian() {
+                eprintln!("[rust-inquisitor] {} уже содержит блок шима.", rc.display());
+            } else {
+                eprintln!(
+                    "[rust-inquisitor] {} already contains the shim block.",
+                    rc.display()
+                );
+            }
+            touched = true;
+            continue;
+        }
+        if std::fs::write(&rc, append_shim_block(&text, &dir_str)).is_ok() {
+            if is_russian() {
+                eprintln!("[rust-inquisitor] блок PATH добавлен в {}", rc.display());
+            } else {
+                eprintln!("[rust-inquisitor] PATH block added to {}", rc.display());
+            }
+            touched = true;
+        }
+    }
+    if !touched {
+        let rc = home.join(".profile");
+        let text = std::fs::read_to_string(&rc).unwrap_or_default();
+        if std::fs::write(&rc, append_shim_block(&text, &dir_str)).is_ok() {
+            if is_russian() {
+                eprintln!(
+                    "[rust-inquisitor] блок PATH добавлен в {} (ни .bashrc, ни .zshrc не нашлось)",
+                    rc.display()
+                );
+            } else {
+                eprintln!(
+                    "[rust-inquisitor] PATH block added to {} (no .bashrc or .zshrc found)",
+                    rc.display()
+                );
+            }
+        }
+    }
+    eprintln!(
+        "{}",
+        pick(
+            "warning: restart your shell (or source the rc file) so the shim lands first in PATH.",
+            "warning: перезапусти шелл (или source rc-файл), чтобы шим встал первым в PATH."
+        )
+    );
+    true
+}
+
+pub(crate) fn do_install_shim(exe: &str) -> bool {
+    let Some(dir) = shim_dir() else {
+        eprintln!(
+            "{}",
+            pick(
+                "[rust-inquisitor] 💀 FATAL: cannot determine the home directory (set HOME)",
+                "[rust-inquisitor] 💀 FATAL: не могу определить домашнюю папку (задай HOME)"
+            )
+        );
+        return false;
+    };
+    if !ensure_dir(&dir) {
+        return false;
+    }
+    let _link = dir.join("cargo");
+    let link = dir.join("cargo");
+    if !clear_old_shim_link(&link) {
+        return false;
+    }
+    if !create_shim_link(exe, &link) {
+        return false;
+    }
 
     #[cfg(windows)]
     {
@@ -649,68 +989,7 @@ pub(crate) fn do_install_shim(exe: &str) -> bool {
         true
     }
     #[cfg(not(windows))]
-    {
-        let Some(home) = home_dir() else {
-            return false;
-        };
-        let dir_str = dir.to_string_lossy();
-        let mut touched = false;
-        for name in [".bashrc", ".zshrc"] {
-            let rc = home.join(name);
-            if !rc.is_file() {
-                continue;
-            }
-            let text = std::fs::read_to_string(&rc).unwrap_or_default();
-            if text
-                .lines()
-                .any(|l| l == SHIM_MARKER || l == LEGACY_SHIM_MARKER)
-            {
-                if is_russian() {
-                    eprintln!("[rust-inquisitor] {} уже содержит блок шима.", rc.display());
-                } else {
-                    eprintln!(
-                        "[rust-inquisitor] {} already contains the shim block.",
-                        rc.display()
-                    );
-                }
-                touched = true;
-                continue;
-            }
-            if std::fs::write(&rc, append_shim_block(&text, &dir_str)).is_ok() {
-                if is_russian() {
-                    eprintln!("[rust-inquisitor] блок PATH добавлен в {}", rc.display());
-                } else {
-                    eprintln!("[rust-inquisitor] PATH block added to {}", rc.display());
-                }
-                touched = true;
-            }
-        }
-        if !touched {
-            let rc = home.join(".profile");
-            let text = std::fs::read_to_string(&rc).unwrap_or_default();
-            if std::fs::write(&rc, append_shim_block(&text, &dir_str)).is_ok() {
-                if is_russian() {
-                    eprintln!(
-                        "[rust-inquisitor] блок PATH добавлен в {} (ни .bashrc, ни .zshrc не нашлось)",
-                        rc.display()
-                    );
-                } else {
-                    eprintln!(
-                        "[rust-inquisitor] PATH block added to {} (no .bashrc or .zshrc found)",
-                        rc.display()
-                    );
-                }
-            }
-        }
-        eprintln!(
-            "{}",
-            pick(
-                "warning: restart your shell (or source the rc file) so the shim lands first in PATH.",
-                "warning: перезапусти шелл (или source rc-файл), чтобы шим встал первым в PATH."
-            )
-        );
-        true
-    }
+    add_shim_to_shell_rcs(&dir)
 }
 
 pub(crate) fn do_uninstall_wrapper(binary: Option<&String>) -> bool {
@@ -931,8 +1210,6 @@ pub(crate) fn find_on_path(exe: &str) -> Option<PathBuf> {
         .find(|c| c.is_file())
 }
 
-// Text-mode doctor: every diagnostic section in one report.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn doctor(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--json") {
         return doctor_json();
@@ -964,209 +1241,10 @@ pub(crate) fn doctor(args: &[String]) -> i32 {
         }
     }
 
-    let mut ours_count = 0usize;
-    let mut rustdoc_ours = false;
-    match cargo_home_dir() {
-        Some(home) => {
-            let cfg = home.join("config.toml");
-            if is_russian() {
-                println!("конфиг cargo: {}", cfg.display());
-            } else {
-                println!("cargo config: {}", cfg.display());
-            }
-            let config = std::fs::read_to_string(&cfg).unwrap_or_default();
-            for key in WRAPPER_KEYS {
-                let (label, is_ours) = match key_state(&config, key, &exe) {
-                    KeyState::Free => (
-                        if is_russian() {
-                            "не задан".to_string()
-                        } else {
-                            "not set".to_string()
-                        },
-                        false,
-                    ),
-                    KeyState::Ours => (
-                        if is_russian() {
-                            "наш (этот бинарь)".to_string()
-                        } else {
-                            "ours (this binary)".to_string()
-                        },
-                        true,
-                    ),
-                    KeyState::Other(v) => (
-                        if is_russian() {
-                            format!("чужой: {v}")
-                        } else {
-                            format!("foreign: {v}")
-                        },
-                        false,
-                    ),
-                };
-                if is_ours {
-                    ours_count += 1;
-                }
-                println!("  {key}: {label}");
-            }
-            rustdoc_ours = matches!(key_state(&config, "rustdoc", &exe), KeyState::Ours);
-            let rustdoc_label = match key_state(&config, "rustdoc", &exe) {
-                KeyState::Free => {
-                    if is_russian() {
-                        "не задан".to_string()
-                    } else {
-                        "not set".to_string()
-                    }
-                }
-                KeyState::Ours => {
-                    if is_russian() {
-                        "наш (этот бинарь)".to_string()
-                    } else {
-                        "ours (this binary)".to_string()
-                    }
-                }
-                KeyState::Other(v) => {
-                    if is_russian() {
-                        format!("чужой: {v}")
-                    } else {
-                        format!("foreign: {v}")
-                    }
-                }
-            };
-            println!("  rustdoc: {rustdoc_label}");
-        }
-        None => {
-            if is_russian() {
-                println!("конфиг cargo: неизвестен (задай HOME или CARGO_HOME)");
-            } else {
-                println!("cargo config: unknown (set HOME or CARGO_HOME)");
-            }
-        }
-    }
-
-    match shim_dir() {
-        Some(dir) => {
-            let link = dir.join("cargo");
-            let first_in_path = env::var_os("PATH")
-                .and_then(|pv| env::split_paths(&pv).next())
-                .is_some_and(|first| first == dir);
-            if is_russian() {
-                println!(
-                    "шим: {} ({})",
-                    dir.display(),
-                    if first_in_path {
-                        "первый в PATH"
-                    } else {
-                        "не первый в PATH"
-                    }
-                );
-            } else {
-                println!(
-                    "shim: {} ({})",
-                    dir.display(),
-                    if first_in_path {
-                        "first in PATH"
-                    } else {
-                        "not first in PATH"
-                    }
-                );
-            }
-            match std::fs::read_link(&link) {
-                Ok(target) => println!("  {} -> {}", link.display(), target.display()),
-                Err(_) => {
-                    if link.exists() {
-                        if is_russian() {
-                            println!("  {} (скопированный бинарь)", link.display());
-                        } else {
-                            println!("  {} (copied binary)", link.display());
-                        }
-                    } else if is_russian() {
-                        println!("  {} (шима нет)", link.display());
-                    } else {
-                        println!("  {} (no shim link)", link.display());
-                    }
-                }
-            }
-        }
-        None => {
-            if is_russian() {
-                println!("шим: неизвестен (задай HOME)");
-            } else {
-                println!("shim: unknown (set HOME)");
-            }
-        }
-    }
-
-    let bp = baseline_path_for(&find_manifest_dir(&[]));
-    match load_baseline(&bp) {
-        Some(set) => {
-            if is_russian() {
-                println!("baseline: {} ({} отпечатков)", bp.display(), set.len());
-            } else {
-                println!("baseline: {} ({} fingerprints)", bp.display(), set.len());
-            }
-        }
-        None => {
-            if is_russian() {
-                println!("baseline: нет ({})", bp.display());
-            } else {
-                println!("baseline: none ({})", bp.display());
-            }
-        }
-    }
-
-    let (config_path, project_cfg) = load_project_config(&find_manifest_dir(&[]));
-    let yes_no = |on: bool| -> &'static str {
-        match (is_russian(), on) {
-            (true, true) => "да",
-            (true, false) => "нет",
-            (false, true) => "yes",
-            (false, false) => "no",
-        }
-    };
-    if is_russian() {
-        println!(
-            "окружение: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}, panic-police={}",
-            yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
-            yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
-            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
-            yes_no(resolve_strict(false, &project_cfg)),
-            yes_no(resolve_github(false, &project_cfg)),
-            yes_no(
-                !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE")
-                    && project_cfg.panic_police.unwrap_or(true)
-            )
-        );
-    } else {
-        println!(
-            "environment: allow-warnings={}, no-touch={}, no-baseline={}, strict={}, github={}, panic-police={}",
-            yes_no(env_flag("RUST_INQUISITOR_ALLOW_WARNINGS")),
-            yes_no(env_flag("RUST_INQUISITOR_NO_TOUCH")),
-            yes_no(env_flag("RUST_INQUISITOR_NO_BASELINE")),
-            yes_no(resolve_strict(false, &project_cfg)),
-            yes_no(resolve_github(false, &project_cfg)),
-            yes_no(
-                !env_flag("RUST_INQUISITOR_NO_PANIC_POLICE")
-                    && project_cfg.panic_police.unwrap_or(true)
-            )
-        );
-    }
-
-    match &config_path {
-        Some(p) => {
-            if is_russian() {
-                println!("конфиг проекта: {}", p.display());
-            } else {
-                println!("project config: {}", p.display());
-            }
-        }
-        None => {
-            if is_russian() {
-                println!("конфиг проекта: нет (дефолт: максимальная строгость)");
-            } else {
-                println!("project config: none (default: maximum strictness)");
-            }
-        }
-    }
-
+    let (ours_count, rustdoc_ours) = doctor_report_cargo_config(&exe);
+    doctor_report_shim();
+    doctor_report_baseline();
+    let project_cfg = doctor_report_environment();
     let rustc_name = if cfg!(windows) { "rustc.exe" } else { "rustc" };
     match find_on_path(rustc_name) {
         Some(p) => println!(
@@ -1191,52 +1269,7 @@ pub(crate) fn doctor(args: &[String]) -> i32 {
         "rust-analyzer (settings.json): \"rust-analyzer.check.command\": \"rust-inquisitor\", \"rust-analyzer.check.args\": [\"check\"]"
     );
 
-    match ours_count {
-        2 if rustdoc_ours => {
-            if is_russian() {
-                println!(
-                    "passive wrapper: АКТИВЕН — оба враппер-ключа и rustdoc указывают на этот бинарь"
-                );
-            } else {
-                println!(
-                    "passive wrapper: ACTIVE — both wrapper keys and rustdoc point at this binary"
-                );
-            }
-        }
-        2 => {
-            if is_russian() {
-                println!(
-                    "passive wrapper: АКТИВЕН — оба враппер-ключа указывают на этот бинарь (ключ rustdoc не прописан — перезапусти install-passive)"
-                );
-            } else {
-                println!(
-                    "passive wrapper: ACTIVE — both wrapper keys point at this binary (rustdoc key not set — rerun install-passive)"
-                );
-            }
-        }
-        1 => {
-            if is_russian() {
-                println!(
-                    "passive wrapper: настроен частично (1 из 2 ключей) — добей: rust-inquisitor install-passive"
-                );
-            } else {
-                println!(
-                    "passive wrapper: partially configured (1 of 2 keys) — complete it: rust-inquisitor install-passive"
-                );
-            }
-        }
-        _ => {
-            if is_russian() {
-                println!(
-                    "passive wrapper: не настроен — включить: rust-inquisitor install-passive"
-                );
-            } else {
-                println!(
-                    "passive wrapper: not configured — enable: rust-inquisitor install-passive"
-                );
-            }
-        }
-    }
+    doctor_report_wrapper_verdict(ours_count, rustdoc_ours);
     0
 }
 
@@ -1403,7 +1436,7 @@ _rust_inquisitor() {
     'fix:apply autofixes, then re-audit'
     'ratchet:warning ceiling that only tightens'
     'map:map of sins (warnings per file)'
-    'carpet:list #[allow] hiding places'
+    'carpet:list allow-attribute hiding places'
     'file:audit one file only'
     'sniff:escalate foreign cargo output from stdin'
     'grep:show only the findings you name'

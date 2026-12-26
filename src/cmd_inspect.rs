@@ -3,10 +3,9 @@
 //! None of them run the user's real command.
 
 use std::path::{Path, PathBuf};
-#[allow(unused_imports)]
 use std::process::Command;
 
-use crate::destroyer::{AuditFinding, AuditOptions, collect_rs_files, run_audit};
+use crate::destroyer::{AuditFinding, collect_rs_files, quiet_audit_options, run_audit};
 use crate::helper::{
     baseline_path_for, env_flag, find_manifest_dir, json_string_field, load_baseline,
     load_project_config, pick, resolve_allow_warnings, resolve_github, resolve_strict,
@@ -67,16 +66,7 @@ pub(crate) fn map_command(
     } else {
         load_baseline(&baseline_path_for(&manifest_dir))
     };
-    let opts = AuditOptions {
-        allow_warnings,
-        quiet: true,
-        strict: resolve_strict(false, &pcfg),
-        github,
-        sarif: None,
-        no_unsafe: true,
-        panic_override: None,
-        max_seconds: None,
-    };
+    let opts = quiet_audit_options(allow_warnings, github, resolve_strict(false, &pcfg));
     let r = run_audit("check", rest, &opts, cargo_cmd, baseline.as_ref());
     let rows = aggregate_sins(&r.warning_files);
     if rows.is_empty() && r.errors == 0 {
@@ -179,19 +169,26 @@ pub(crate) fn grep_finding_matches(
         || f.message.to_ascii_lowercase().contains(&q)
 }
 
-/// `rust-inquisitor grep <query> [--code LINT]... [--file PATH] [--clippy]`
-/// — 🔍 the loupe: one quiet audit, but only the findings you named are
-/// shown (by lint code, by file, or by a word in the message). Matched
-/// unknown warnings block (exit 2); baseline-known ones are marked;
-/// project errors stay fatal (101) whatever the lens.
-// One cohesive command handler: parse args, do the action, print the verdict.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn grep_command(
-    rest: &[String],
-    cargo_cmd: &Path,
-    allow_cli: bool,
-    github_cli: bool,
-) -> i32 {
+struct GrepArgs {
+    query: String,
+    codes: Vec<String>,
+    file_filter: String,
+    clippy: bool,
+    audit_args: Vec<String>,
+}
+
+fn grep_usage_error() -> i32 {
+    eprintln!(
+        "{}",
+        pick(
+            "[rust-inquisitor] 🔍 usage: rust-inquisitor grep <query> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
+            "[rust-inquisitor] 🔍 использование: rust-inquisitor grep <запрос> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
+        )
+    );
+    EXIT_BLOCKED_WARNINGS
+}
+
+fn parse_grep_args(rest: &[String]) -> Result<GrepArgs, i32> {
     let mut query = String::new();
     let mut codes: Vec<String> = Vec::new();
     let mut file_filter = String::new();
@@ -202,14 +199,7 @@ pub(crate) fn grep_command(
         let a = &rest[i];
         if a == "--code" || a == "--file" {
             let Some(v) = rest.get(i + 1) else {
-                eprintln!(
-                    "{}",
-                    pick(
-                        "[rust-inquisitor] 🔍 usage: rust-inquisitor grep <query> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
-                        "[rust-inquisitor] 🔍 использование: rust-inquisitor grep <запрос> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
-                    )
-                );
-                return EXIT_BLOCKED_WARNINGS;
+                return Err(grep_usage_error());
             };
             if a == "--code" {
                 codes.push(v.clone());
@@ -247,15 +237,73 @@ pub(crate) fn grep_command(
         }
     }
     if query.is_empty() && codes.is_empty() && file_filter.is_empty() {
-        eprintln!(
-            "{}",
-            pick(
-                "[rust-inquisitor] 🔍 usage: rust-inquisitor grep <query> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
-                "[rust-inquisitor] 🔍 использование: rust-inquisitor grep <запрос> [--code LINT] [--file PATH] [--clippy] [--manifest-path=P]",
-            )
-        );
-        return EXIT_BLOCKED_WARNINGS;
+        return Err(grep_usage_error());
     }
+    Ok(GrepArgs {
+        query,
+        codes,
+        file_filter,
+        clippy,
+        audit_args,
+    })
+}
+
+fn print_grep_matches(matched: &[&AuditFinding], allow_warnings: bool) -> usize {
+    let mut blocking = 0usize;
+    for f in matched {
+        if !f.is_error && !f.known {
+            blocking += 1;
+        }
+        let shown_file = if f.file.is_empty() {
+            "(cargo)"
+        } else {
+            f.file.as_str()
+        };
+        let loc = match (f.line, f.col) {
+            (Some(l), Some(c)) => format!("{shown_file}:{l}:{c}"),
+            (Some(l), None) => format!("{shown_file}:{l}"),
+            _ => shown_file.to_string(),
+        };
+        let code = if f.code.is_empty() {
+            "-"
+        } else {
+            f.code.as_str()
+        };
+        let level = if f.is_error {
+            "fatal error"
+        } else if f.known || allow_warnings {
+            "warning"
+        } else {
+            "error"
+        };
+        let tag = if f.known { " [known]" } else { "" };
+        eprintln!("{level} [{code}] {loc} {}{tag}", f.message);
+    }
+    blocking
+}
+
+/// `rust-inquisitor grep <query> [--code LINT]... [--file PATH] [--clippy]`
+/// — 🔍 the loupe: one quiet audit, but only the findings you named are
+/// shown (by lint code, by file, or by a word in the message). Matched
+/// unknown warnings block (exit 2); baseline-known ones are marked;
+/// project errors stay fatal (101) whatever the lens.
+pub(crate) fn grep_command(
+    rest: &[String],
+    cargo_cmd: &Path,
+    allow_cli: bool,
+    github_cli: bool,
+) -> i32 {
+    let parsed = match parse_grep_args(rest) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+    let GrepArgs {
+        query,
+        codes,
+        file_filter,
+        clippy,
+        audit_args,
+    } = parsed;
     let manifest_dir = find_manifest_dir(&audit_args);
     let (_, pcfg) = load_project_config(&manifest_dir);
     let allow_warnings = resolve_allow_warnings(allow_cli, &pcfg);
@@ -265,16 +313,7 @@ pub(crate) fn grep_command(
     } else {
         load_baseline(&baseline_path_for(&manifest_dir))
     };
-    let opts = AuditOptions {
-        allow_warnings,
-        quiet: true,
-        strict: resolve_strict(false, &pcfg),
-        github,
-        sarif: None,
-        no_unsafe: true,
-        panic_override: None,
-        max_seconds: None,
-    };
+    let opts = quiet_audit_options(allow_warnings, github, resolve_strict(false, &pcfg));
     let r = run_audit(
         if clippy { "clippy" } else { "check" },
         &audit_args,
@@ -316,36 +355,7 @@ pub(crate) fn grep_command(
         );
         return 0;
     }
-    let mut blocking = 0usize;
-    for f in &matched {
-        if !f.is_error && !f.known {
-            blocking += 1;
-        }
-        let shown_file = if f.file.is_empty() {
-            "(cargo)"
-        } else {
-            f.file.as_str()
-        };
-        let loc = match (f.line, f.col) {
-            (Some(l), Some(c)) => format!("{shown_file}:{l}:{c}"),
-            (Some(l), None) => format!("{shown_file}:{l}"),
-            _ => shown_file.to_string(),
-        };
-        let code = if f.code.is_empty() {
-            "-"
-        } else {
-            f.code.as_str()
-        };
-        let level = if f.is_error {
-            "fatal error"
-        } else if f.known || allow_warnings {
-            "warning"
-        } else {
-            "error"
-        };
-        let tag = if f.known { " [known]" } else { "" };
-        eprintln!("{level} [{code}] {loc} {}{tag}", f.message);
-    }
+    let blocking = print_grep_matches(&matched, allow_warnings);
     eprintln!(
         "{}",
         pick(
@@ -693,16 +703,7 @@ pub(crate) fn file_command(
     } else {
         load_baseline(&baseline_path_for(&manifest_dir))
     };
-    let opts = AuditOptions {
-        allow_warnings,
-        quiet: true,
-        strict: resolve_strict(false, &pcfg),
-        github,
-        sarif: None,
-        no_unsafe: true,
-        panic_override: None,
-        max_seconds: None,
-    };
+    let opts = quiet_audit_options(allow_warnings, github, resolve_strict(false, &pcfg));
     let r = run_audit("check", &audit_args, &opts, cargo_cmd, baseline.as_ref());
     let mine: Vec<(String, bool)> = r
         .warning_files

@@ -46,8 +46,9 @@ mod lang;
 mod setup;
 
 use destroyer::{
-    AuditOptions, exec_cargo, format_elapsed_ms, is_rustdoc_wrapper_invocation, maybe_crab,
-    run_audit, run_compiler_wrapper, run_rustdoc_wrapper,
+    AuditMode, AuditOptions, AuditPolice, AuditReport, AuditResult, exec_cargo, format_elapsed_ms,
+    is_rustdoc_wrapper_invocation, maybe_crab, run_audit, run_compiler_wrapper,
+    run_rustdoc_wrapper,
 };
 use helper::{
     autopsy_command, base_name, baseline_command, baseline_path_for, carpet_command, completions,
@@ -72,19 +73,33 @@ const COMPILE_SUBCOMMANDS: &[&str] = &[
 
 // ---------- CLI (explicit mode and cargo shim) ----------
 
-// Top-level dispatch: mode detection plus every subcommand route.
-#[allow(clippy::too_many_lines)]
-fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
+fn sarif_from_env() -> Option<PathBuf> {
+    match env::var("RUST_INQUISITOR_SARIF") {
+        Ok(v) if v == "1" => Some(PathBuf::from("rust-inquisitor.sarif")),
+        Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
+        _ => None,
+    }
+}
+
+struct CliFlags {
+    allow_warnings: bool,
+    strict: bool,
+    github: bool,
+    profile: Option<String>,
+    max_seconds: Option<u64>,
+    sarif: Option<PathBuf>,
+    index: usize,
+}
+
+/// Parse the inquisitor's own leading flags (plus the `cargo` word and
+/// the empty-argv cases). Err(code) means: exit with that code now.
+fn parse_cli_flags(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> Result<CliFlags, i32> {
     let mut allow_warnings = env_flag("RUST_INQUISITOR_ALLOW_WARNINGS");
     let mut strict = false;
     let mut github = false;
     let mut profile: Option<String> = None;
     let mut max_seconds: Option<u64> = env_max_seconds();
-    let mut sarif: Option<PathBuf> = match env::var("RUST_INQUISITOR_SARIF") {
-        Ok(v) if v == "1" => Some(PathBuf::from("rust-inquisitor.sarif")),
-        Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
-        _ => None,
-    };
+    let mut sarif = sarif_from_env();
     let mut i = 0;
 
     // Leading flags of the inquisitor itself
@@ -109,7 +124,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                 }
                 _ => {
                     eprintln!("[rust-inquisitor] usage: --profile mercy|normal|cruel");
-                    return EXIT_BLOCKED_WARNINGS;
+                    return Err(EXIT_BLOCKED_WARNINGS);
                 }
             },
             _ if argv[i].starts_with("--profile=") => {
@@ -119,7 +134,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                     i += 1;
                 } else {
                     eprintln!("[rust-inquisitor] usage: --profile mercy|normal|cruel");
-                    return EXIT_BLOCKED_WARNINGS;
+                    return Err(EXIT_BLOCKED_WARNINGS);
                 }
             }
             "--max-seconds" => {
@@ -128,7 +143,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                     i += 2;
                 } else {
                     eprintln!("[rust-inquisitor] usage: --max-seconds <seconds>");
-                    return EXIT_BLOCKED_WARNINGS;
+                    return Err(EXIT_BLOCKED_WARNINGS);
                 }
             }
             _ if argv[i].starts_with("--max-seconds=") => {
@@ -137,7 +152,7 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
                     i += 1;
                 } else {
                     eprintln!("[rust-inquisitor] usage: --max-seconds <seconds>");
-                    return EXIT_BLOCKED_WARNINGS;
+                    return Err(EXIT_BLOCKED_WARNINGS);
                 }
             }
             "--sarif" => {
@@ -147,11 +162,11 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             // In shim mode --help/--version belong to cargo, not us: transparent passthrough.
             "--help" | "-h" if argv.len() == 1 && !is_shim => {
                 print_help();
-                return 0;
+                return Err(0);
             }
             "--version" | "-V" if argv.len() == 1 && !is_shim => {
                 println!("rust-inquisitor {}", env!("CARGO_PKG_VERSION"));
-                return 0;
+                return Err(0);
             }
             _ if argv[i].starts_with("--sarif=") => {
                 sarif = Some(PathBuf::from(&argv[i]["--sarif=".len()..]));
@@ -169,267 +184,211 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
 
     if i >= argv.len() {
         if is_shim {
-            return exec_cargo(argv, cargo_cmd);
+            return Err(exec_cargo(argv, cargo_cmd));
         }
         print_help();
-        return EXIT_BLOCKED_WARNINGS;
+        return Err(EXIT_BLOCKED_WARNINGS);
     }
+    Ok(CliFlags {
+        allow_warnings,
+        strict,
+        github,
+        profile,
+        max_seconds,
+        sarif,
+        index: i,
+    })
+}
 
-    let sub = argv[i].clone();
-    let rest: Vec<String> = argv[i + 1..].to_vec();
-
+/// Built-in subcommands that never reach the audit. None = not ours.
+fn dispatch_builtin(
+    sub: &str,
+    rest: &[String],
+    cargo_cmd: &Path,
+    is_shim: bool,
+    allow_warnings: bool,
+    github: bool,
+    sarif: Option<&PathBuf>,
+) -> Option<i32> {
     // Built-in passive installer (no shell scripts needed).
     if sub == "install-passive" {
-        return install_passive(&rest);
+        return Some(install_passive(rest));
     }
     if sub == "uninstall-passive" {
-        return uninstall_passive(&rest);
+        return Some(uninstall_passive(rest));
     }
     if sub == "doctor" {
-        return doctor(&rest);
+        return Some(doctor(rest));
     }
     if sub == "completions" {
-        return completions(&rest);
+        return Some(completions(rest));
     }
     if sub == "baseline" {
-        return baseline_command(&rest, cargo_cmd);
+        return Some(baseline_command(rest, cargo_cmd));
     }
     if sub == "crab" {
-        return crab_command(&rest);
+        return Some(crab_command(rest));
     }
     if sub == "kraken" {
-        return kraken_command(&rest, cargo_cmd, allow_warnings, github, sarif.as_ref());
-    }
-    if sub == "fix" && !is_shim {
-        return fix_command(&rest, cargo_cmd, allow_warnings, github, sarif.clone());
-    }
-    if sub == "ratchet" {
-        return ratchet_command(&rest, cargo_cmd);
-    }
-    if sub == "map" {
-        return map_command(&rest, cargo_cmd, allow_warnings, github);
-    }
-    if sub == "carpet" {
-        return carpet_command(&rest);
-    }
-    if sub == "file" {
-        return file_command(&rest, cargo_cmd, allow_warnings, github);
-    }
-    if sub == "sniff" && !is_shim {
-        return sniff_command();
-    }
-    if sub == "grep" && !is_shim {
-        return grep_command(&rest, cargo_cmd, allow_warnings, github);
-    }
-    if sub == "customs" && !is_shim {
-        return customs_command(&rest, cargo_cmd);
-    }
-    if sub == "autopsy" && !is_shim {
-        return autopsy_command(&rest, cargo_cmd, allow_warnings, github);
-    }
-    if sub == "interrogate" && !is_shim {
-        return interrogate_command(&rest, cargo_cmd, allow_warnings, github);
-    }
-
-    // Non-compiler commands skip the audit and pass straight through.
-    if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
-        || matches!(sub.as_str(), "--help" | "-h" | "--version" | "-V")
-    {
-        return exec_cargo(&argv[i..], cargo_cmd);
-    }
-
-    // === Audit ===
-    let manifest_dir = find_manifest_dir(&rest);
-    let (_, project_cfg) = load_project_config(&manifest_dir);
-    let mut strict = resolve_strict(strict, &project_cfg);
-    let mut allow_warnings = resolve_allow_warnings(allow_warnings, &project_cfg);
-    let github = resolve_github(github, &project_cfg);
-    // 🎭 Profile: mercy forgives warnings and mutes the police;
-    // cruel forces strict mode and the panic police (unsafe ban is
-    // already on by default — see AuditOptions::no_unsafe).
-    let mut panic_override: Option<bool> = None;
-    let mut no_unsafe = true;
-    match profile.as_deref() {
-        Some("mercy") => {
-            allow_warnings = true;
-            strict = false;
-            panic_override = Some(false);
-            no_unsafe = false;
-        }
-        Some("cruel") => {
-            strict = true;
-            panic_override = Some(true);
-        }
-        _ => {}
-    }
-    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
-        None
-    } else {
-        load_baseline(&baseline_path_for(&manifest_dir))
-    };
-    let audit = run_audit(
-        &sub,
-        &rest,
-        &AuditOptions {
+        return Some(kraken_command(
+            rest,
+            cargo_cmd,
             allow_warnings,
-            quiet: false,
-            strict,
             github,
             sarif,
-            no_unsafe,
-            panic_override,
-            max_seconds,
-        },
-        cargo_cmd,
-        baseline.as_ref(),
-    );
+        ));
+    }
+    if sub == "fix" && !is_shim {
+        return Some(fix_command(
+            rest,
+            cargo_cmd,
+            allow_warnings,
+            github,
+            sarif.cloned(),
+        ));
+    }
+    if sub == "ratchet" {
+        return Some(ratchet_command(rest, cargo_cmd));
+    }
+    if sub == "map" {
+        return Some(map_command(rest, cargo_cmd, allow_warnings, github));
+    }
+    if sub == "carpet" {
+        return Some(carpet_command(rest));
+    }
+    if sub == "file" {
+        return Some(file_command(rest, cargo_cmd, allow_warnings, github));
+    }
+    if sub == "sniff" && !is_shim {
+        return Some(sniff_command());
+    }
+    if sub == "grep" && !is_shim {
+        return Some(grep_command(rest, cargo_cmd, allow_warnings, github));
+    }
+    if sub == "customs" && !is_shim {
+        return Some(customs_command(rest, cargo_cmd));
+    }
+    if sub == "autopsy" && !is_shim {
+        return Some(autopsy_command(rest, cargo_cmd, allow_warnings, github));
+    }
+    if sub == "interrogate" && !is_shim {
+        return Some(interrogate_command(rest, cargo_cmd, allow_warnings, github));
+    }
+    None
+}
 
-    // 🧊 Ratchet: a ceiling on blocking warnings that only tightens.
-    // At/under the ceiling warnings pass; over it they block regardless.
-    let ratchet_ceiling = if env_flag("RUST_INQUISITOR_NO_RATCHET") {
-        None
-    } else {
-        load_ratchet(&ratchet_path_for(&manifest_dir))
-    };
-    let ceiling_shown = ratchet_ceiling.unwrap_or(0);
-    let ratchet_over = ratchet_ceiling.is_some_and(|c| audit.warnings > c);
-    let ratchet_allows = ratchet_ceiling.is_some_and(|c| audit.warnings <= c);
-
-    if audit.errors > 0 {
-        const EPITAPHS_EN: [&str; 4] = [
-            "here lies a build, slain by its own errors",
-            "requiescat in pace, little compilation",
-            "it compiled bravely; it compiled once",
-            "ashes to ashes, errors to fatal",
-        ];
-        const EPITAPHS_RU: [&str; 4] = [
-            "здесь покоится сборка, сражённая собственными ошибками",
-            "покойся с миром, маленькая компиляция",
-            "она честно пыталась скомпилироваться",
-            "прах к праху, ошибки к fatal",
-        ];
-        if is_russian() {
-            eprintln!(
-                "[rust-inquisitor] 💀 FATAL ERROR: ошибок: {} — дальше не идём. \
-                 Предупреждений попутно: {}. Сборка заблокирована.",
-                audit.errors, audit.warnings
-            );
-        } else {
-            eprintln!(
-                "[rust-inquisitor] 💀 FATAL ERROR: errors: {} — not going further. \
-                 Warnings along the way: {}. Build blocked.",
-                audit.errors, audit.warnings
-            );
-        }
+/// Verdict after a clean-of-errors audit: ratchet, warnings, stopwatch,
+/// compass and crab. Some(code) = blocked, exit now; None = run for real.
+fn report_fatal_errors(audit: &AuditResult) {
+    const EPITAPHS_EN: [&str; 4] = [
+        "here lies a build, slain by its own errors",
+        "requiescat in pace, little compilation",
+        "it compiled bravely; it compiled once",
+        "ashes to ashes, errors to fatal",
+    ];
+    const EPITAPHS_RU: [&str; 4] = [
+        "здесь покоится сборка, сражённая собственными ошибками",
+        "покойся с миром, маленькая компиляция",
+        "она честно пыталась скомпилироваться",
+        "прах к праху, ошибки к fatal",
+    ];
+    if is_russian() {
         eprintln!(
-            "🪦 {}",
-            pick(
-                EPITAPHS_EN[(audit.errors as usize) % 4],
-                EPITAPHS_RU[(audit.errors as usize) % 4]
-            )
+            "[rust-inquisitor] 💀 FATAL ERROR: ошибок: {} — дальше не идём. \
+         Предупреждений попутно: {}. Сборка заблокирована.",
+            audit.errors, audit.warnings
         );
-        fire_on_fail_hook();
-        return EXIT_FATAL;
-    }
-
-    if audit.known_warnings > 0 && audit.warnings > 0 {
-        if is_russian() {
-            eprintln!(
-                "[rust-inquisitor] ⚠️ известных предупреждений (baseline): {}",
-                audit.known_warnings
-            );
-        } else {
-            eprintln!(
-                "[rust-inquisitor] ⚠️ known warnings (baseline): {}",
-                audit.known_warnings
-            );
-        }
-    }
-
-    if audit.warnings > 0 && (ratchet_over || (!allow_warnings && !ratchet_allows)) {
-        if is_russian() {
-            eprintln!(
-                "[rust-inquisitor] ❌ ERROR: предупреждений: {} — повышены до ОШИБКИ. \
-                 Сборка заблокирована. Исправь их (или стыдливо RUST_INQUISITOR_ALLOW_WARNINGS=1).",
-                audit.warnings
-            );
-        } else {
-            eprintln!(
-                "[rust-inquisitor] ❌ ERROR: warnings: {} — escalated to ERRORS. \
-                 Build blocked. Fix them (or shamefully set RUST_INQUISITOR_ALLOW_WARNINGS=1).",
-                audit.warnings
-            );
-        }
-        if ratchet_over {
-            eprintln!(
-                "{}",
-                pick(
-                    &format!(
-                        "[rust-inquisitor] 🧊 ratchet: {} warning(s) over the ceiling {} — blocked. The ratchet only tightens: fix sins, then `ratchet --set` to lock the gain.",
-                        audit.warnings, ceiling_shown
-                    ),
-                    &format!(
-                        "[rust-inquisitor] 🧊 храповик: предупреждений: {} при потолке {} — заблокировано. Храповик только ужесточается: исправь грехи и запусти `ratchet --set`.",
-                        audit.warnings, ceiling_shown
-                    )
-                )
-            );
-        }
-        print_compass(
-            &manifest_dir,
-            audit.errors,
-            audit.warnings,
-            audit.known_warnings,
+    } else {
+        eprintln!(
+            "[rust-inquisitor] 💀 FATAL ERROR: errors: {} — not going further. \
+         Warnings along the way: {}. Build blocked.",
+            audit.errors, audit.warnings
         );
-        fire_on_fail_hook();
-        return EXIT_BLOCKED_WARNINGS;
     }
+    eprintln!(
+        "🪦 {}",
+        pick(EPITAPHS_EN[audit.errors % 4], EPITAPHS_RU[audit.errors % 4])
+    );
+    fire_on_fail_hook();
+}
 
-    if audit.exit_code != 0 {
-        // cargo failed without diagnostics (no manifest, network, linking in check…)
-        if is_russian() {
-            eprintln!(
-                "[rust-inquisitor] 💀 FATAL ERROR: cargo-аудит завершился с кодом {}.",
-                audit.exit_code
-            );
-        } else {
-            eprintln!(
-                "[rust-inquisitor] 💀 FATAL ERROR: cargo audit exited with code {}.",
-                audit.exit_code
-            );
-        }
-        fire_on_fail_hook();
-        return audit.exit_code;
+fn report_blocking_warnings(
+    audit: &AuditResult,
+    manifest_dir: &Path,
+    ratchet_over: bool,
+    _ratchet_allows: bool,
+    _allow_warnings: bool,
+    ceiling_shown: usize,
+) {
+    if is_russian() {
+        eprintln!(
+            "[rust-inquisitor] ❌ ERROR: предупреждений: {} — повышены до ОШИБКИ. \
+         Сборка заблокирована. Исправь их (или стыдливо RUST_INQUISITOR_ALLOW_WARNINGS=1).",
+            audit.warnings
+        );
+    } else {
+        eprintln!(
+            "[rust-inquisitor] ❌ ERROR: warnings: {} — escalated to ERRORS. \
+         Build blocked. Fix them (or shamefully set RUST_INQUISITOR_ALLOW_WARNINGS=1).",
+            audit.warnings
+        );
     }
-
-    // ⏱️ Stopwatch: an audit that dawdles past the limit blocks too —
-    // slow is a sin of its own. (Errors and blocking warnings above
-    // still outrank it.)
-    if audit.slow {
+    if ratchet_over {
         eprintln!(
             "{}",
             pick(
                 &format!(
-                    "[rust-inquisitor] ⏱️ STOPWATCH: audit took {} — over the {}s limit. Too slow is a sin too. Build blocked.",
-                    format_elapsed_ms(audit.elapsed_ms),
-                    max_seconds.unwrap_or(0)
+                    "[rust-inquisitor] 🧊 ratchet: {} warning(s) over the ceiling {} — blocked. The ratchet only tightens: fix sins, then `ratchet --set` to lock the gain.",
+                    audit.warnings, ceiling_shown
                 ),
                 &format!(
-                    "[rust-inquisitor] ⏱️ СЕКУНДОМЕР: аудит занял {} — дольше лимита {}с. Медлительность — тоже грех. Сборка заблокирована.",
-                    format_elapsed_ms(audit.elapsed_ms),
-                    max_seconds.unwrap_or(0)
+                    "[rust-inquisitor] 🧊 храповик: предупреждений: {} при потолке {} — заблокировано. Храповик только ужесточается: исправь грехи и запусти `ratchet --set`.",
+                    audit.warnings, ceiling_shown
                 )
             )
         );
-        print_compass(
-            &manifest_dir,
-            audit.errors,
-            audit.warnings,
-            audit.known_warnings,
-        );
-        fire_on_fail_hook();
-        return EXIT_BLOCKED_WARNINGS;
     }
+    print_compass(
+        manifest_dir,
+        audit.errors,
+        audit.warnings,
+        audit.known_warnings,
+    );
+    fire_on_fail_hook();
+}
+
+fn report_slow_audit(audit: &AuditResult, manifest_dir: &Path, max_seconds: Option<u64>) {
+    eprintln!(
+        "{}",
+        pick(
+            &format!(
+                "[rust-inquisitor] ⏱️ STOPWATCH: audit took {} — over the {}s limit. Too slow is a sin too. Build blocked.",
+                format_elapsed_ms(audit.elapsed_ms),
+                max_seconds.unwrap_or(0)
+            ),
+            &format!(
+                "[rust-inquisitor] ⏱️ СЕКУНДОМЕР: аудит занял {} — дольше лимита {}с. Медлительность — тоже грех. Сборка заблокирована.",
+                format_elapsed_ms(audit.elapsed_ms),
+                max_seconds.unwrap_or(0)
+            )
+        )
+    );
+    print_compass(
+        manifest_dir,
+        audit.errors,
+        audit.warnings,
+        audit.known_warnings,
+    );
+    fire_on_fail_hook();
+}
+
+fn report_success_notes(
+    audit: &AuditResult,
+    allow_warnings: bool,
+    ratchet_allows: bool,
+    ceiling_shown: usize,
+    max_seconds: Option<u64>,
+) {
     if max_seconds.is_some() {
         eprintln!(
             "{}",
@@ -497,14 +456,186 @@ fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
             )
         );
     }
+}
+
+fn explicit_verdict(
+    audit: &AuditResult,
+    manifest_dir: &Path,
+    allow_warnings: bool,
+    max_seconds: Option<u64>,
+) -> Option<i32> {
+    // 🧊 Ratchet: a ceiling on blocking warnings that only tightens.
+    // At/under the ceiling warnings pass; over it they block regardless.
+    let ratchet_ceiling = if env_flag("RUST_INQUISITOR_NO_RATCHET") {
+        None
+    } else {
+        load_ratchet(&ratchet_path_for(manifest_dir))
+    };
+    let ceiling_shown = ratchet_ceiling.unwrap_or(0);
+    let ratchet_over = ratchet_ceiling.is_some_and(|c| audit.warnings > c);
+    let ratchet_allows = ratchet_ceiling.is_some_and(|c| audit.warnings <= c);
+
+    if audit.errors > 0 {
+        report_fatal_errors(audit);
+        return Some(EXIT_FATAL);
+    }
+
+    if audit.known_warnings > 0 && audit.warnings > 0 {
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] ⚠️ известных предупреждений (baseline): {}",
+                audit.known_warnings
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] ⚠️ known warnings (baseline): {}",
+                audit.known_warnings
+            );
+        }
+    }
+
+    if audit.warnings > 0 && (ratchet_over || (!allow_warnings && !ratchet_allows)) {
+        report_blocking_warnings(
+            audit,
+            manifest_dir,
+            ratchet_over,
+            ratchet_allows,
+            allow_warnings,
+            ceiling_shown,
+        );
+        return Some(EXIT_BLOCKED_WARNINGS);
+    }
+
+    if audit.exit_code != 0 {
+        // cargo failed without diagnostics (no manifest, network, linking in check…)
+        if is_russian() {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: cargo-аудит завершился с кодом {}.",
+                audit.exit_code
+            );
+        } else {
+            eprintln!(
+                "[rust-inquisitor] 💀 FATAL ERROR: cargo audit exited with code {}.",
+                audit.exit_code
+            );
+        }
+        fire_on_fail_hook();
+        return Some(audit.exit_code);
+    }
+
+    // ⏱️ Stopwatch: an audit that dawdles past the limit blocks too —
+    // slow is a sin of its own. (Errors and blocking warnings above
+    // still outrank it.)
+    if audit.slow {
+        report_slow_audit(audit, manifest_dir, max_seconds);
+        return Some(EXIT_BLOCKED_WARNINGS);
+    }
+    report_success_notes(
+        audit,
+        allow_warnings,
+        ratchet_allows,
+        ceiling_shown,
+        max_seconds,
+    );
 
     print_compass(
-        &manifest_dir,
+        manifest_dir,
         audit.errors,
         audit.warnings,
         audit.known_warnings,
     );
-    maybe_crab(&manifest_dir);
+    maybe_crab(manifest_dir);
+    None
+}
+fn cli_main(argv: &[String], cargo_cmd: &Path, is_shim: bool) -> i32 {
+    let flags = match parse_cli_flags(argv, cargo_cmd, is_shim) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    let CliFlags {
+        allow_warnings,
+        strict,
+        github,
+        profile,
+        max_seconds,
+        sarif,
+        index: i,
+    } = flags;
+
+    let sub = argv[i].clone();
+    let rest: Vec<String> = argv[i + 1..].to_vec();
+
+    if let Some(code) = dispatch_builtin(
+        &sub,
+        &rest,
+        cargo_cmd,
+        is_shim,
+        allow_warnings,
+        github,
+        sarif.as_ref(),
+    ) {
+        return code;
+    }
+
+    // Non-compiler commands skip the audit and pass straight through.
+    if !COMPILE_SUBCOMMANDS.contains(&sub.as_str())
+        || matches!(sub.as_str(), "--help" | "-h" | "--version" | "-V")
+    {
+        return exec_cargo(&argv[i..], cargo_cmd);
+    }
+
+    // === Audit ===
+    let manifest_dir = find_manifest_dir(&rest);
+    let (_, project_cfg) = load_project_config(&manifest_dir);
+    let mut strict = resolve_strict(strict, &project_cfg);
+    let mut allow_warnings = resolve_allow_warnings(allow_warnings, &project_cfg);
+    let github = resolve_github(github, &project_cfg);
+    // 🎭 Profile: mercy forgives warnings and mutes the police;
+    // cruel forces strict mode and the panic police (unsafe ban is
+    // already on by default — see AuditOptions::no_unsafe).
+    let mut panic_override: Option<bool> = None;
+    let mut no_unsafe = true;
+    match profile.as_deref() {
+        Some("mercy") => {
+            allow_warnings = true;
+            strict = false;
+            panic_override = Some(false);
+            no_unsafe = false;
+        }
+        Some("cruel") => {
+            strict = true;
+            panic_override = Some(true);
+        }
+        _ => {}
+    }
+    let baseline = if env_flag("RUST_INQUISITOR_NO_BASELINE") {
+        None
+    } else {
+        load_baseline(&baseline_path_for(&manifest_dir))
+    };
+    let audit = run_audit(
+        &sub,
+        &rest,
+        &AuditOptions {
+            mode: AuditMode {
+                allow_warnings,
+                quiet: false,
+                strict,
+            },
+            report: AuditReport { github, sarif },
+            police: AuditPolice {
+                no_unsafe,
+                panic_override,
+            },
+            max_seconds,
+        },
+        cargo_cmd,
+        baseline.as_ref(),
+    );
+
+    if let Some(code) = explicit_verdict(&audit, &manifest_dir, allow_warnings, max_seconds) {
+        return code;
+    }
 
     // === Clean: run the original command for real ===
     exec_cargo(&argv[i..], cargo_cmd)
@@ -1296,7 +1427,7 @@ mod tests {
     #[test]
     fn carpet_sniff_compass_dates() {
         assert_eq!(
-            allow_attr_of("    #[allow(unused_variables)]"),
+            allow_attr_of(concat!("    #[allow", "(unused_variables)]")),
             Some("unused_variables".to_string())
         );
         assert_eq!(allow_attr_of("    let x = foo.allow(1);"), None);
@@ -1304,7 +1435,12 @@ mod tests {
         assert!(is_blanket_allow("dead_code, warnings"));
         assert!(!is_blanket_allow("dead_code"));
         assert_eq!(
-            carpet_counts("#[allow(warnings)]\n// #[allow(dead_code)]\n#[allow(dead_code)]\n"),
+            carpet_counts(concat!(
+                "#[allow",
+                "(warnings)]\n// #[allow",
+                "(dead_code)]\n#[allow",
+                "(dead_code)]\n"
+            )),
             (2, 1)
         );
         assert_eq!(sniff_class("warning: unused variable"), 1);

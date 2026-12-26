@@ -4,6 +4,17 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-26
+
+### Added
+
+- 🎲 Library crab, second appetite: `Crab::guard_replace` registers a zone the crab does not empty but secretly swaps — each bite hands the host's replacer closure the old value plus a fresh random roll, and whatever it returns becomes the new value, so reads keep succeeding with the wrong data inside (`is_eaten()` stays false). Plain `guard` zones still vanish outright, and mixed colonies bite either kind. A panicking replacer is caught (value untouched, bite missed) so the crab thread survives; `restore` heals either kind once the host notices.
+
+### Fixed
+
+- 🧼 The last hidden pedantic findings are gone for real. In 0.4.2 eleven of them were covered by targeted `#[allow]` attributes: the CI gate (`-D clippy::pedantic`) respects attributes, but the inquisitor's own `--strict clippy` / `kraken` (which force-warn pedantic) resurfaced all eleven. Those long handlers — `run_audit`, `cli_main`, the installer/doctor paths, and the axe/grep/baseline/kraken/ratchet commands — are now split into focused helpers and the allowances deleted; `AuditOptions` became `AuditMode` + `AuditReport` + `AuditPolice` (no struct carries excessive booleans any more). `rust-inquisitor --strict clippy` and `rust-inquisitor kraken` on this repository now report zero — the carpet shows only six `dead_code` allowances on Unix-only setup helpers, which are not pedantic findings. Behaviour is unchanged.
+- 🦀 Library: calling `Crabbed::with_mut` as a plain statement raised a "must be used" warning — which the inquisitor escalates to a blocking error in host code. `Crabbed::edit` joins the API for the statement style: mutate in place, nothing returned, nothing to use or ignore. `with_mut` stays for the value style.
+
 ## [0.4.2] - 2026-12-26
 
 ### Changed

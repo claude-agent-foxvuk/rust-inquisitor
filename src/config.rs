@@ -190,6 +190,27 @@ pub(crate) fn load_ratchet(path: &Path) -> Option<usize> {
     parse_ratchet(&text)
 }
 
+/// The `--manifest-path` pieces of `rest`, ready to forward verbatim to
+/// every sub-phase (both `--manifest-path P` and `--manifest-path=P`).
+#[must_use]
+pub(crate) fn forward_manifest_path_args(rest: &[String]) -> Vec<String> {
+    let mut forward: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest[i] == "--manifest-path" && i + 1 < rest.len() {
+            forward.push(rest[i].clone());
+            forward.push(rest[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if rest[i].starts_with("--manifest-path=") {
+            forward.push(rest[i].clone());
+        }
+        i += 1;
+    }
+    forward
+}
+
 /// Workspace root for `start` (the manifest directory in use): the nearest
 /// ancestor whose `Cargo.toml` declares a `[workspace]` table, else `start`
 /// itself. The baseline always lives at the root so member-directory runs
